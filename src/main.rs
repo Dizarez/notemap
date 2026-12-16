@@ -21,11 +21,15 @@ use storage::Dir;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("NoteMap")
+        .with_inner_size([1100.0, 720.0])
+        .with_min_inner_size([520.0, 360.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("NoteMap")
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([520.0, 360.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
