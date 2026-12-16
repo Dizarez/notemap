@@ -1,0 +1,1398 @@
+#![cfg_attr(windows, windows_subsystem = "windows")] // без консольного окна на Windows
+
+mod editor;
+mod map;
+mod search;
+mod settings;
+mod storage;
+
+use eframe::egui;
+use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, Sense, Stroke, vec2};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use editor::EditorState;
+use map::{MapData, MapView};
+use search::{SearchHit, SearchMode};
+use settings::{Palette, Settings};
+use storage::Dir;
+
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("NoteMap")
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([520.0, 360.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "NoteMap",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Editor,
+    Map,
+}
+
+/// Элемент, который перетаскивают в дереве файлов.
+#[derive(Clone)]
+enum DragItem {
+    File(String),
+    Dir(String),
+}
+
+impl DragItem {
+    fn path(&self) -> &str {
+        match self {
+            DragItem::File(p) | DragItem::Dir(p) => p,
+        }
+    }
+    fn label(&self) -> String {
+        match self {
+            DragItem::File(p) => format!("📝 {}", storage::display_name(p)),
+            DragItem::Dir(p) => format!("📁 {}", storage::base_name(p)),
+        }
+    }
+    fn can_move_to(&self, target_dir: &str) -> bool {
+        let p = self.path();
+        if storage::parent(p) == target_dir {
+            return false;
+        }
+        if let DragItem::Dir(d) = self {
+            if target_dir == d || target_dir.starts_with(&format!("{d}/")) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Действия из дерева файлов (собираются за кадр, выполняются после отрисовки).
+enum TreeAction {
+    Open(String),
+    OpenAtLine(String, usize),
+    FocusOnMap(String),
+    NewFile(String),
+    NewDir(String),
+    RenameFile(String),
+    RenameDir(String),
+    DeleteFile(String),
+    DeleteDir(String),
+    MoveFile { file: String, target_dir: String },
+    MoveDir { dir: String, target_dir: String },
+}
+
+/// Диалоги, которые показываются поверх окна.
+enum Dialog {
+    None,
+    NewFile { dir: String, name: String, pos: Option<[f32; 2]> },
+    NewDir { parent: String, name: String },
+    RenameFile { old: String, name: String },
+    RenameDir { old: String, name: String },
+    DeleteFile { name: String },
+    DeleteDir { path: String, file_count: usize },
+}
+
+struct App {
+    folder: Option<PathBuf>,
+    tree: Dir,
+    files: Vec<String>,
+    dirs: Vec<String>,
+    map: MapData,
+    view: MapView,
+
+    open_file: Option<String>,
+    text: String,
+    dirty: bool,
+    last_edit: Instant,
+    editor: EditorState,
+
+    tab: Tab,
+    show_sidebar: bool,
+    show_settings: bool,
+    settings: Settings,
+
+    search_query: String,
+    search_focus: bool,
+    search_cache_key: String,
+    search_hits: Vec<SearchHit>,
+
+    dialog: Dialog,
+    status: String,
+
+    /// Фоновые диалоги выбора папки / картинок (чтобы интерфейс не зависал).
+    folder_picker: Option<Receiver<Option<PathBuf>>>,
+    image_picker: Option<Receiver<Option<Vec<PathBuf>>>>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self {
+            folder: None,
+            tree: Dir::default(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            map: MapData::default(),
+            view: MapView::default(),
+            open_file: None,
+            text: String::new(),
+            dirty: false,
+            last_edit: Instant::now(),
+            editor: EditorState::default(),
+            tab: Tab::Editor,
+            show_sidebar: true,
+            show_settings: false,
+            settings: Settings::default(),
+            search_query: String::new(),
+            search_focus: false,
+            search_cache_key: String::new(),
+            search_hits: Vec::new(),
+            dialog: Dialog::None,
+            status: String::new(),
+            folder_picker: None,
+            image_picker: None,
+        };
+        if let Some(st) = cc.storage {
+            if let Some(s) = st.get_string("settings") {
+                if let Ok(parsed) = serde_json::from_str::<Settings>(&s) {
+                    app.settings = parsed;
+                }
+            }
+            if let Some(v) = st.get_string("show_sidebar") {
+                app.show_sidebar = v == "1";
+            }
+            if let Some(folder) = st.get_string("last_folder") {
+                let p = PathBuf::from(folder);
+                if p.is_dir() {
+                    app.load_folder(p);
+                    if let Some(f) = st.get_string("last_file") {
+                        if app.files.contains(&f) {
+                            app.open(&f);
+                        }
+                    }
+                }
+            }
+        }
+        settings::apply(&cc.egui_ctx, app.settings.theme);
+        app
+    }
+
+    // ---------- работа с файлами и папками ----------
+
+    fn load_folder(&mut self, folder: PathBuf) {
+        self.save_current();
+        self.open_file = None;
+        self.text.clear();
+        self.dirty = false;
+        self.editor.clear_cache();
+        self.map = storage::load_map(&folder);
+        self.folder = Some(folder);
+        self.view = MapView::default();
+        self.search_query.clear();
+        self.invalidate_search();
+        self.refresh();
+    }
+
+    fn invalidate_search(&mut self) {
+        self.search_cache_key.clear();
+        self.search_hits.clear();
+    }
+
+    fn refresh(&mut self) {
+        let Some(folder) = &self.folder else { return };
+        self.tree = storage::scan(folder);
+        self.files.clear();
+        self.dirs.clear();
+        self.tree.all_files(&mut self.files);
+        self.tree.all_dirs(&mut self.dirs);
+        if self.map.sync_with_files(&self.files) {
+            self.save_map();
+        }
+        if let Some(f) = &self.open_file {
+            if !self.files.contains(f) {
+                self.open_file = None;
+                self.text.clear();
+                self.dirty = false;
+            }
+        }
+        self.invalidate_search();
+    }
+
+    fn save_map(&mut self) {
+        if let Some(folder) = &self.folder {
+            if let Err(e) = storage::save_map(folder, &self.map) {
+                self.status = format!("Не удалось сохранить карту: {e}");
+            }
+        }
+    }
+
+    fn save_current(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let (Some(folder), Some(name)) = (&self.folder, &self.open_file) {
+            match std::fs::write(storage::abs(folder, name), &self.text) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.status = format!("Сохранено: {}", storage::display_name(name));
+                }
+                Err(e) => self.status = format!("Ошибка сохранения: {e}"),
+            }
+        }
+    }
+
+    fn open(&mut self, rel: &str) {
+        if self.open_file.as_deref() == Some(rel) {
+            self.tab = Tab::Editor;
+            return;
+        }
+        self.save_current();
+        let Some(folder) = &self.folder else { return };
+        match std::fs::read_to_string(storage::abs(folder, rel)) {
+            Ok(t) => {
+                self.text = t;
+                self.open_file = Some(rel.to_string());
+                self.dirty = false;
+                self.editor.reset_file();
+                self.tab = Tab::Editor;
+            }
+            Err(e) => self.status = format!("Не удалось открыть файл: {e}"),
+        }
+    }
+
+    fn create_file(&mut self, dir: &str, name: &str, pos: Option<[f32; 2]>) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("Папка не выбрана")?;
+        let fname = storage::file_name_from_input(name)?;
+        let rel = storage::join(dir, &fname);
+        let path = storage::abs(&folder, &rel);
+        if path.exists() {
+            return Err("Файл с таким именем уже есть".into());
+        }
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, "").map_err(|e| e.to_string())?;
+        if let Some(p) = pos {
+            self.map.nodes.insert(rel.clone(), p);
+        }
+        self.refresh();
+        self.save_map();
+        self.open(&rel);
+        Ok(())
+    }
+
+    fn create_dir(&mut self, parent: &str, name: &str) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("Папка не выбрана")?;
+        let dname = storage::dir_name_from_input(name)?;
+        let rel = storage::join(parent, &dname);
+        let path = storage::abs(&folder, &rel);
+        if path.exists() {
+            return Err("Папка с таким именем уже есть".into());
+        }
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        self.refresh();
+        Ok(())
+    }
+
+    fn rename_file(&mut self, old: &str, name: &str) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("Папка не выбрана")?;
+        let fname = storage::file_name_from_input(name)?;
+        let new = storage::join(storage::parent(old), &fname);
+        if new == old {
+            return Ok(());
+        }
+        if storage::abs(&folder, &new).exists() {
+            return Err("Файл с таким именем уже есть".into());
+        }
+        if self.open_file.as_deref() == Some(old) {
+            self.save_current();
+        }
+        std::fs::rename(storage::abs(&folder, old), storage::abs(&folder, &new))
+            .map_err(|e| e.to_string())?;
+        self.map.rename(old, &new);
+        if self.open_file.as_deref() == Some(old) {
+            self.open_file = Some(new);
+        }
+        self.save_map();
+        self.refresh();
+        Ok(())
+    }
+
+    fn rename_dir(&mut self, old_dir: &str, name: &str) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("Папка не выбрана")?;
+        let dname = storage::dir_name_from_input(name)?;
+        let new_dir = storage::join(storage::parent(old_dir), &dname);
+        if new_dir == old_dir {
+            return Ok(());
+        }
+        if storage::abs(&folder, &new_dir).exists() {
+            return Err("Папка с таким именем уже есть".into());
+        }
+        self.save_current();
+        std::fs::rename(storage::abs(&folder, old_dir), storage::abs(&folder, &new_dir))
+            .map_err(|e| e.to_string())?;
+        self.map.rename_dir(old_dir, &new_dir);
+        let pre = format!("{old_dir}/");
+        if let Some(open) = &mut self.open_file {
+            if let Some(rest) = open.strip_prefix(&pre) {
+                *open = format!("{new_dir}/{rest}");
+            }
+        }
+        self.save_map();
+        self.refresh();
+        Ok(())
+    }
+
+    fn move_file(&mut self, old: &str, target_dir: &str) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("Папка не выбрана")?;
+        let new = storage::join(target_dir, storage::base_name(old));
+        if new == old {
+            return Ok(());
+        }
+        if storage::abs(&folder, &new).exists() {
+            return Err("В целевой папке уже есть файл с таким именем".into());
+        }
+        if self.open_file.as_deref() == Some(old) {
+            self.save_current();
+        }
+        std::fs::rename(storage::abs(&folder, old), storage::abs(&folder, &new))
+            .map_err(|e| e.to_string())?;
+        self.map.rename(old, &new);
+        if self.open_file.as_deref() == Some(old) {
+            self.open_file = Some(new);
+        }
+        self.save_map();
+        self.refresh();
+        Ok(())
+    }
+
+    fn move_dir(&mut self, old_dir: &str, target_dir: &str) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("Папка не выбрана")?;
+        if target_dir == old_dir || target_dir.starts_with(&format!("{old_dir}/")) {
+            return Err("Нельзя переместить папку внутрь себя".into());
+        }
+        let new_dir = storage::join(target_dir, storage::base_name(old_dir));
+        if new_dir == old_dir {
+            return Ok(());
+        }
+        if storage::abs(&folder, &new_dir).exists() {
+            return Err("В целевой папке уже есть папка с таким именем".into());
+        }
+        self.save_current();
+        std::fs::rename(storage::abs(&folder, old_dir), storage::abs(&folder, &new_dir))
+            .map_err(|e| e.to_string())?;
+        self.map.rename_dir(old_dir, &new_dir);
+        let pre = format!("{old_dir}/");
+        if let Some(open) = &mut self.open_file {
+            if let Some(rest) = open.strip_prefix(&pre) {
+                *open = format!("{new_dir}/{rest}");
+            }
+        }
+        self.save_map();
+        self.refresh();
+        Ok(())
+    }
+
+    fn delete_file(&mut self, rel: &str) {
+        let Some(folder) = self.folder.clone() else { return };
+        if self.open_file.as_deref() == Some(rel) {
+            self.open_file = None;
+            self.text.clear();
+            self.dirty = false;
+        }
+        if let Err(e) = std::fs::remove_file(storage::abs(&folder, rel)) {
+            self.status = format!("Не удалось удалить: {e}");
+        }
+        self.refresh();
+    }
+
+    fn delete_dir(&mut self, rel: &str) {
+        let Some(folder) = self.folder.clone() else { return };
+        let pre = format!("{rel}/");
+        if self.open_file.as_deref().is_some_and(|f| f.starts_with(&pre)) {
+            self.open_file = None;
+            self.text.clear();
+            self.dirty = false;
+        }
+        if let Err(e) = std::fs::remove_dir_all(storage::abs(&folder, rel)) {
+            self.status = format!("Не удалось удалить папку: {e}");
+        }
+        self.refresh();
+    }
+
+    fn request_delete_dir(&mut self, rel: String) {
+        let count = self.tree.find(&rel).map(|d| d.count_files()).unwrap_or(0);
+        let has_subdirs = self.tree.find(&rel).is_some_and(|d| !d.dirs.is_empty());
+        if count == 0 && !has_subdirs {
+            self.delete_dir(&rel);
+        } else {
+            self.dialog = Dialog::DeleteDir { path: rel, file_count: count };
+        }
+    }
+
+    fn apply_tree_action(&mut self, act: TreeAction) {
+        match act {
+            TreeAction::Open(f) => self.open(&f),
+            TreeAction::OpenAtLine(f, line) => {
+                self.open(&f);
+                self.editor.scroll_to_line = Some(line);
+            }
+            TreeAction::FocusOnMap(f) => {
+                self.tab = Tab::Map;
+                self.view.focus_on = Some(f);
+            }
+            TreeAction::NewFile(dir) => {
+                self.dialog = Dialog::NewFile { dir, name: String::new(), pos: None };
+            }
+            TreeAction::NewDir(parent) => {
+                self.dialog = Dialog::NewDir { parent, name: String::new() };
+            }
+            TreeAction::RenameFile(f) => {
+                let name = storage::display_name(&f).to_string();
+                self.dialog = Dialog::RenameFile { old: f, name };
+            }
+            TreeAction::RenameDir(d) => {
+                let name = storage::base_name(&d).to_string();
+                self.dialog = Dialog::RenameDir { old: d, name };
+            }
+            TreeAction::DeleteFile(f) => {
+                self.dialog = Dialog::DeleteFile { name: f };
+            }
+            TreeAction::DeleteDir(d) => self.request_delete_dir(d),
+            TreeAction::MoveFile { file, target_dir } => {
+                if let Err(e) = self.move_file(&file, &target_dir) {
+                    self.status = e;
+                }
+            }
+            TreeAction::MoveDir { dir, target_dir } => {
+                if let Err(e) = self.move_dir(&dir, &target_dir) {
+                    self.status = e;
+                }
+            }
+        }
+    }
+
+    // ---------- фоновые диалоги ----------
+
+    fn pick_folder(&mut self, ctx: &egui::Context) {
+        if self.folder_picker.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = rfd::FileDialog::new()
+                .set_title("Выбери папку с заметками")
+                .pick_folder();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.folder_picker = Some(rx);
+    }
+
+    fn poll_folder_picker(&mut self) {
+        let Some(rx) = &self.folder_picker else { return };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.folder_picker = None;
+                if let Some(p) = res {
+                    self.load_folder(p);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.folder_picker = None,
+        }
+    }
+
+    fn pick_images(&mut self, ctx: &egui::Context) {
+        if self.image_picker.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = rfd::FileDialog::new()
+                .set_title("Выбери картинку")
+                .add_filter("Изображения", &storage::IMAGE_EXTS)
+                .pick_files();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.image_picker = Some(rx);
+    }
+
+    fn poll_image_picker(&mut self) {
+        let Some(rx) = &self.image_picker else { return };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.image_picker = None;
+                if let Some(paths) = res {
+                    self.insert_image_files(&paths);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.image_picker = None,
+        }
+    }
+
+    fn insert_image_files(&mut self, paths: &[PathBuf]) {
+        let Some(folder) = self.folder.clone() else { return };
+        if self.open_file.is_none() {
+            self.status = "Сначала открой файл, куда вставить картинку".into();
+            return;
+        }
+        let mut added = 0;
+        for p in paths {
+            if !storage::is_image(p) {
+                continue;
+            }
+            match storage::import_image(&folder, p) {
+                Ok(rel) => {
+                    self.editor.insert_image_link(&mut self.text, &rel);
+                    added += 1;
+                }
+                Err(e) => self.status = format!("Не удалось вставить картинку: {e}"),
+            }
+        }
+        if added > 0 {
+            self.dirty = true;
+            self.last_edit = Instant::now();
+            self.tab = Tab::Editor;
+            self.invalidate_search();
+        }
+    }
+
+    // ---------- интерфейс ----------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let icon = if self.show_sidebar { "◀ Файлы" } else { "▶ Файлы" };
+            if ui
+                .selectable_label(self.show_sidebar, icon)
+                .on_hover_text("Показать/скрыть список файлов (Ctrl+B)")
+                .clicked()
+            {
+                self.show_sidebar = !self.show_sidebar;
+            }
+            ui.separator();
+            let picking = self.folder_picker.is_some();
+            if ui
+                .add_enabled(!picking, egui::Button::new("📂 Открыть папку"))
+                .clicked()
+            {
+                self.pick_folder(&ui.ctx().clone());
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.tab, Tab::Editor, "📝 Редактор");
+            ui.selectable_value(&mut self.tab, Tab::Map, "🗺 Карта");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .selectable_label(self.show_settings, "⚙")
+                    .on_hover_text("Настройки")
+                    .clicked()
+                {
+                    self.show_settings = !self.show_settings;
+                }
+                if let Some(folder) = &self.folder {
+                    ui.weak(folder.display().to_string());
+                }
+            });
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Файлы");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.folder.is_some() {
+                    if ui.small_button("🔄").on_hover_text("Обновить список").clicked() {
+                        self.refresh();
+                        self.editor.clear_cache();
+                    }
+                    if ui.small_button("📁").on_hover_text("Новая папка").clicked() {
+                        self.dialog = Dialog::NewDir { parent: String::new(), name: String::new() };
+                    }
+                    if ui.small_button("➕").on_hover_text("Новый файл").clicked() {
+                        self.dialog = Dialog::NewFile { dir: String::new(), name: String::new(), pos: None };
+                    }
+                }
+            });
+        });
+
+        if self.folder.is_none() {
+            ui.separator();
+            ui.label("Папка не выбрана.");
+            let picking = self.folder_picker.is_some();
+            if ui
+                .add_enabled(!picking, egui::Button::new("📂 Открыть папку"))
+                .clicked()
+            {
+                self.pick_folder(&ui.ctx().clone());
+            }
+            return;
+        }
+
+        // Строка поиска: `текст` — по имени, `#текст` — внутри файлов
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has_text = !self.search_query.is_empty();
+                if has_text && ui.small_button("×").on_hover_text("Очистить поиск").clicked() {
+                    self.search_query.clear();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .desired_width(ui.available_width())
+                            .clip_text(true)
+                            .hint_text("🔍 файл или #текст"),
+                    );
+                    if self.search_focus {
+                        resp.request_focus();
+                        self.search_focus = false;
+                    }
+                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.search_query.clear();
+                        resp.surrender_focus();
+                    }
+                });
+            });
+        });
+        ui.separator();
+
+        let mut action: Option<TreeAction> = None;
+
+        // Зона сброса «В корень» при перетаскивании из подпапки
+        if let Some(dragged) = egui::DragAndDrop::payload::<DragItem>(ui.ctx()) {
+            if dragged.can_move_to("") {
+                let (r, dropped) = ui.dnd_drop_zone::<DragItem, _>(
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .corner_radius(CornerRadius::same(4))
+                        .stroke(Stroke::new(1.0, pal.accent)),
+                    |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label("📥 В корень");
+                    },
+                );
+                let _ = r;
+                if let Some(item) = dropped {
+                    match item.as_ref() {
+                        DragItem::File(f) => {
+                            action = Some(TreeAction::MoveFile { file: f.clone(), target_dir: String::new() });
+                        }
+                        DragItem::Dir(d) => {
+                            action = Some(TreeAction::MoveDir { dir: d.clone(), target_dir: String::new() });
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+            }
+        }
+
+        let query = self.search_query.clone();
+        match search::parse(&query) {
+            SearchMode::None => {
+                if self.tree.dirs.is_empty() && self.tree.files.is_empty() {
+                    ui.weak("Здесь пока пусто. Нажми ➕ чтобы создать файл.");
+                }
+                let tree = self.tree.clone();
+                let dirs = self.dirs.clone();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.render_dir(ui, &tree, &dirs, pal, &mut action);
+                    });
+            }
+            SearchMode::ByName(q) => {
+                let matched: Vec<String> = self
+                    .files
+                    .iter()
+                    .filter(|f| search::contains_ci(storage::display_name(f), q) || search::contains_ci(f, q))
+                    .cloned()
+                    .collect();
+                if matched.is_empty() {
+                    ui.weak("Ничего не найдено");
+                } else {
+                    let dirs = self.dirs.clone();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for f in &matched {
+                                self.render_file_row(ui, f, true, &dirs, &mut action);
+                            }
+                        });
+                }
+            }
+            SearchMode::InContent(q) => {
+                if self.search_cache_key != q {
+                    if let Some(folder) = &self.folder {
+                        self.search_hits = search::search_content(
+                            folder,
+                            &self.files,
+                            self.open_file.as_deref(),
+                            &self.text,
+                            q,
+                        );
+                        self.search_cache_key = q.to_string();
+                    }
+                }
+                if self.search_hits.is_empty() {
+                    ui.weak("В тексте ничего не найдено");
+                } else {
+                    ui.weak(format!("Найдено: {}", self.search_hits.len()));
+                    ui.add_space(2.0);
+                    let hits = self.search_hits.clone();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for hit in &hits {
+                            let dir = storage::parent(&hit.file);
+                            let title = if dir.is_empty() {
+                                storage::display_name(&hit.file).to_string()
+                            } else {
+                                format!("{}  ({dir})", storage::display_name(&hit.file))
+                            };
+                            let resp = ui
+                                .scope(|ui| {
+                                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("{title}\n{}", hit.snippet))
+                                            .size(12.5),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Truncate);
+                                    ui.add_sized([ui.available_width(), 34.0], btn)
+                                })
+                                .inner;
+                            if resp.clicked() {
+                                action = Some(TreeAction::OpenAtLine(hit.file.clone(), hit.line_no));
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+                }
+            }
+        }
+
+        // Плавающая подпись при перетаскивании файла/папки
+        if let (Some(item), Some(pos)) = (
+            egui::DragAndDrop::payload::<DragItem>(ui.ctx()),
+            ui.ctx().pointer_latest_pos(),
+        ) {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("dnd_preview"),
+            ));
+            let text = item.label();
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), pal.text);
+            let rect = egui::Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(12.0, 8.0));
+            painter.rect_filled(rect, CornerRadius::same(4), pal.panel);
+            painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+            painter.galley(rect.min + vec2(6.0, 4.0), galley, pal.text);
+        }
+
+        if let Some(act) = action {
+            self.apply_tree_action(act);
+        }
+    }
+
+    fn render_dir(
+        &self,
+        ui: &mut egui::Ui,
+        dir: &Dir,
+        all_dirs: &[String],
+        pal: &Palette,
+        action: &mut Option<TreeAction>,
+    ) {
+        for sub in &dir.dirs {
+            let id = ui.scope_id().with(("dir_node", &sub.path));
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                true,
+            );
+            let open = state.is_open();
+            let icon = if open { "📂" } else { "📁" };
+            let label = format!("{icon} {}", storage::base_name(&sub.path));
+            let resp = ui.add_sized(
+                [ui.available_width(), 22.0],
+                egui::Button::selectable(false, label)
+                    .truncate()
+                    .sense(Sense::click_and_drag()),
+            );
+            if resp.clicked() {
+                state.toggle(ui);
+            }
+            if resp.drag_started() {
+                resp.dnd_set_drag_payload(DragItem::Dir(sub.path.clone()));
+            }
+            if let Some(item) = resp.dnd_hover_payload::<DragItem>() {
+                if item.can_move_to(&sub.path) {
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.5, pal.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            if let Some(item) = resp.dnd_release_payload::<DragItem>() {
+                if item.can_move_to(&sub.path) {
+                    match item.as_ref() {
+                        DragItem::File(f) => {
+                            *action = Some(TreeAction::MoveFile {
+                                file: f.clone(),
+                                target_dir: sub.path.clone(),
+                            });
+                        }
+                        DragItem::Dir(d) => {
+                            *action = Some(TreeAction::MoveDir {
+                                dir: d.clone(),
+                                target_dir: sub.path.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            resp.context_menu(|ui| {
+                if ui.button("➕ Новый файл").clicked() {
+                    *action = Some(TreeAction::NewFile(sub.path.clone()));
+                    ui.close();
+                }
+                if ui.button("📁 Новая подпапка").clicked() {
+                    *action = Some(TreeAction::NewDir(sub.path.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Переименовать").clicked() {
+                    *action = Some(TreeAction::RenameDir(sub.path.clone()));
+                    ui.close();
+                }
+                ui.menu_button("Переместить в…", |ui| {
+                    let item = DragItem::Dir(sub.path.clone());
+                    if ui.add_enabled(item.can_move_to(""), egui::Button::new("📁 Корень")).clicked() {
+                        *action = Some(TreeAction::MoveDir {
+                            dir: sub.path.clone(),
+                            target_dir: String::new(),
+                        });
+                        ui.close();
+                    }
+                    for d in all_dirs {
+                        if ui.add_enabled(item.can_move_to(d), egui::Button::new(format!("📁 {d}"))).clicked() {
+                            *action = Some(TreeAction::MoveDir {
+                                dir: sub.path.clone(),
+                                target_dir: d.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button("🗑 Удалить папку").clicked() {
+                    *action = Some(TreeAction::DeleteDir(sub.path.clone()));
+                    ui.close();
+                }
+            });
+
+            state.show_body_indented(&resp, ui, |ui| {
+                self.render_dir(ui, sub, all_dirs, pal, action);
+            });
+        }
+
+        for f in &dir.files {
+            self.render_file_row(ui, f, false, all_dirs, action);
+        }
+    }
+
+    fn render_file_row(
+        &self,
+        ui: &mut egui::Ui,
+        f: &str,
+        show_folder: bool,
+        all_dirs: &[String],
+        action: &mut Option<TreeAction>,
+    ) {
+        let selected = self.open_file.as_deref() == Some(f);
+        let mut label = storage::display_name(f).to_string();
+        if selected && self.dirty {
+            label.push_str(" •");
+        }
+        if show_folder {
+            let dir = storage::parent(f);
+            if !dir.is_empty() {
+                label.push_str(&format!("  ({dir})"));
+            }
+        }
+        let resp = ui.add_sized(
+            [ui.available_width(), 22.0],
+            egui::Button::selectable(selected, label)
+                .truncate()
+                .sense(Sense::click_and_drag()),
+        );
+        if resp.clicked() {
+            *action = Some(TreeAction::Open(f.to_string()));
+        }
+        if resp.drag_started() {
+            resp.dnd_set_drag_payload(DragItem::File(f.to_string()));
+        }
+        resp.context_menu(|ui| {
+            if ui.button("Открыть").clicked() {
+                *action = Some(TreeAction::Open(f.to_string()));
+                ui.close();
+            }
+            if ui.button("Показать на карте").clicked() {
+                *action = Some(TreeAction::FocusOnMap(f.to_string()));
+                ui.close();
+            }
+            if ui.button("Переименовать").clicked() {
+                *action = Some(TreeAction::RenameFile(f.to_string()));
+                ui.close();
+            }
+            if !all_dirs.is_empty() || !storage::parent(f).is_empty() {
+                ui.menu_button("Переместить в…", |ui| {
+                    let cur = storage::parent(f);
+                    if ui.add_enabled(!cur.is_empty(), egui::Button::new("📁 Корень")).clicked() {
+                        *action = Some(TreeAction::MoveFile {
+                            file: f.to_string(),
+                            target_dir: String::new(),
+                        });
+                        ui.close();
+                    }
+                    for d in all_dirs {
+                        if ui.add_enabled(cur != d, egui::Button::new(format!("📁 {d}"))).clicked() {
+                            *action = Some(TreeAction::MoveFile {
+                                file: f.to_string(),
+                                target_dir: d.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("🗑 Удалить").clicked() {
+                *action = Some(TreeAction::DeleteFile(f.to_string()));
+                ui.close();
+            }
+        });
+    }
+
+    fn editor_panel(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some(name) = self.open_file.clone() else {
+            ui.centered_and_justified(|ui| {
+                if self.folder.is_none() {
+                    ui.label("Открой папку с заметками, чтобы начать.");
+                } else {
+                    ui.label("Выбери файл слева или на карте.");
+                }
+            });
+            return;
+        };
+        let Some(folder) = self.folder.clone() else { return };
+
+        ui.horizontal(|ui| {
+            ui.heading(storage::display_name(&name));
+            let dir = storage::parent(&name);
+            if !dir.is_empty() {
+                ui.weak(format!("📁 {dir}"));
+            }
+            if self.dirty {
+                ui.weak("• не сохранено");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let picking = self.image_picker.is_some();
+                if ui
+                    .add_enabled(!picking, egui::Button::new("🖼 Картинка"))
+                    .on_hover_text("Вставить картинку (или перетащи файл / Ctrl+V)")
+                    .clicked()
+                {
+                    self.pick_images(&ui.ctx().clone());
+                }
+            });
+        });
+        ui.separator();
+
+        let highlight = match search::parse(&self.search_query) {
+            SearchMode::InContent(q) => Some(q.to_string()),
+            _ => None,
+        };
+
+        let changed = editor::show(
+            ui,
+            &folder,
+            &name,
+            &mut self.text,
+            &mut self.editor,
+            &self.settings,
+            pal,
+            highlight.as_deref(),
+        );
+        if changed {
+            self.dirty = true;
+            self.last_edit = Instant::now();
+            self.invalidate_search();
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut action: Option<Box<dyn FnOnce(&mut App) -> Result<(), String>>> = None;
+
+        match &mut self.dialog {
+            Dialog::None => return,
+            Dialog::NewFile { dir, name, pos } => {
+                egui::Modal::new(egui::Id::unique("dlg_new")).show(ctx, |ui| {
+                    ui.heading("Новый файл");
+                    if !dir.is_empty() {
+                        ui.weak(format!("В папке: {dir}"));
+                    }
+                    let r = ui.text_edit_singleline(name);
+                    r.request_focus();
+                    ui.horizontal(|ui| {
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Создать").clicked() || enter {
+                            let (d, n, p) = (dir.clone(), name.clone(), *pos);
+                            action = Some(Box::new(move |a| a.create_file(&d, &n, p)));
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::NewDir { parent, name } => {
+                egui::Modal::new(egui::Id::unique("dlg_new_dir")).show(ctx, |ui| {
+                    ui.heading("Новая папка");
+                    if !parent.is_empty() {
+                        ui.weak(format!("Внутри: {parent}"));
+                    }
+                    let r = ui.text_edit_singleline(name);
+                    r.request_focus();
+                    ui.horizontal(|ui| {
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Создать").clicked() || enter {
+                            let (p, n) = (parent.clone(), name.clone());
+                            action = Some(Box::new(move |a| a.create_dir(&p, &n)));
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::RenameFile { old, name } => {
+                egui::Modal::new(egui::Id::unique("dlg_rename")).show(ctx, |ui| {
+                    ui.heading("Переименовать файл");
+                    let r = ui.text_edit_singleline(name);
+                    r.request_focus();
+                    ui.horizontal(|ui| {
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Готово").clicked() || enter {
+                            let (o, n) = (old.clone(), name.clone());
+                            action = Some(Box::new(move |a| a.rename_file(&o, &n)));
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::RenameDir { old, name } => {
+                egui::Modal::new(egui::Id::unique("dlg_rename_dir")).show(ctx, |ui| {
+                    ui.heading("Переименовать папку");
+                    let r = ui.text_edit_singleline(name);
+                    r.request_focus();
+                    ui.horizontal(|ui| {
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Готово").clicked() || enter {
+                            let (o, n) = (old.clone(), name.clone());
+                            action = Some(Box::new(move |a| a.rename_dir(&o, &n)));
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::DeleteFile { name } => {
+                egui::Modal::new(egui::Id::unique("dlg_delete")).show(ctx, |ui| {
+                    ui.heading("Удалить файл?");
+                    ui.label(format!(
+                        "«{}» будет удалён без возможности восстановления.",
+                        storage::display_name(name)
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            let n = name.clone();
+                            action = Some(Box::new(move |a| {
+                                a.delete_file(&n);
+                                Ok(())
+                            }));
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::DeleteDir { path, file_count } => {
+                egui::Modal::new(egui::Id::unique("dlg_delete_dir")).show(ctx, |ui| {
+                    ui.heading("Удалить папку?");
+                    ui.label(format!(
+                        "Папка «{}» не пустая (файлов внутри: {file_count}).\nУдалить её вместе со всем содержимым?",
+                        storage::base_name(path)
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить всё").clicked() {
+                            let p = path.clone();
+                            action = Some(Box::new(move |a| {
+                                a.delete_dir(&p);
+                                Ok(())
+                            }));
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if let Some(act) = action {
+            match act(self) {
+                Ok(()) => close = true,
+                Err(e) => self.status = e,
+            }
+        }
+        if close {
+            self.dialog = Dialog::None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_folder_picker();
+        self.poll_image_picker();
+
+        // горячие клавиши
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S))) {
+            self.save_current();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B))) {
+            self.show_sidebar = !self.show_sidebar;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::M))) {
+            self.tab = if self.tab == Tab::Map { Tab::Editor } else { Tab::Map };
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
+            self.show_sidebar = true;
+            self.search_focus = true;
+        }
+
+        // Вставка картинки из буфера обмена (Ctrl+V)
+        if self.tab == Tab::Editor
+            && self.open_file.is_some()
+            && matches!(self.dialog, Dialog::None)
+        {
+            if let Some(img) = editor::take_pasted_image(&ctx) {
+                if let Some(folder) = self.folder.clone() {
+                    match storage::save_pasted_image(&folder, &img) {
+                        Ok(rel) => {
+                            self.editor.insert_image_link(&mut self.text, &rel);
+                            self.dirty = true;
+                            self.last_edit = Instant::now();
+                            self.invalidate_search();
+                            self.status = "Картинка вставлена".into();
+                        }
+                        Err(e) => self.status = format!("Не удалось вставить картинку: {e}"),
+                    }
+                }
+            }
+        }
+
+        // Перетаскивание картинок в окно
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.insert_image_files(&dropped);
+        }
+
+        // автосохранение через небольшую паузу после последнего ввода
+        if self.dirty {
+            let left = AUTOSAVE_DELAY.saturating_sub(self.last_edit.elapsed());
+            if left.is_zero() {
+                self.save_current();
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+
+        let pal = settings::palette(self.settings.theme);
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(3.0);
+            self.top_bar(ui);
+            ui.add_space(3.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.weak(&self.status);
+                if self.settings.show_hints {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak("Ctrl+S — сохранить · Ctrl+F — поиск · Ctrl+B — файлы · Ctrl+M — карта");
+                    });
+                }
+            });
+        });
+        if self.show_sidebar {
+            egui::Panel::left("files")
+                .resizable(true)
+                .default_size(240.0)
+                .min_size(160.0)
+                .max_size(520.0)
+                .show(ui, |ui| self.sidebar(ui, &pal));
+        }
+        egui::CentralPanel::default_margins().show(ui, |ui| match self.tab {
+            Tab::Editor => self.editor_panel(ui, &pal),
+            Tab::Map => {
+                if self.folder.is_none() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Открой папку, чтобы увидеть карту.");
+                    });
+                } else {
+                    let out = map::show(
+                        ui,
+                        &mut self.map,
+                        &mut self.view,
+                        self.open_file.as_deref(),
+                        &pal,
+                        self.settings.show_hints,
+                    );
+                    if out.changed {
+                        self.save_map();
+                    }
+                    if let Some(f) = out.open {
+                        self.open(&f);
+                    }
+                    if let Some(f) = out.delete {
+                        self.dialog = Dialog::DeleteFile { name: f };
+                    }
+                    if let Some(f) = out.rename {
+                        let name = storage::display_name(&f).to_string();
+                        self.dialog = Dialog::RenameFile { old: f, name };
+                    }
+                    if let Some(p) = out.new_file_at {
+                        self.dialog = Dialog::NewFile {
+                            dir: String::new(),
+                            name: String::new(),
+                            pos: Some(p),
+                        };
+                    }
+                }
+            }
+        });
+
+        // Подсказка поверх окна, когда пользователь тащит файл извне
+        if self.open_file.is_some() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("drop_overlay"),
+            ));
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "🖼 Отпусти картинку, чтобы вставить в заметку",
+                egui::FontId::proportional(20.0),
+                Color32::WHITE,
+            );
+        }
+
+        if settings::window(&ctx, &mut self.show_settings, &mut self.settings) {
+            settings::apply(&ctx, self.settings.theme);
+        }
+
+        self.dialogs(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.save_current();
+        if let Ok(json) = serde_json::to_string(&self.settings) {
+            storage.set_string("settings", json);
+        }
+        storage.set_string("show_sidebar", if self.show_sidebar { "1" } else { "0" }.into());
+        if let Some(f) = &self.folder {
+            storage.set_string("last_folder", f.display().to_string());
+        }
+        storage.set_string("last_file", self.open_file.clone().unwrap_or_default());
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_current();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Проверяем, что все значки есть во встроенных шрифтах.
+    #[test]
+    fn icons_have_glyphs() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let font = egui::FontId::proportional(14.0);
+        let mut missing = Vec::new();
+        for s in [
+            "◀", "▶", "📂", "📁", "📝", "🗺", "⚙", "🔄", "➕", "🖼", "🔍", "🗑", "×", "📥",
+            "•", "·", "—", "«", "»", "…",
+        ] {
+            if !ctx.fonts_mut(|f| f.has_glyphs(&font, s)) {
+                missing.push(s);
+            }
+        }
+        assert!(missing.is_empty(), "нет глифов для: {missing:?}");
+    }
+
+    #[test]
+    fn search_cyrillic_case_insensitive() {
+        let r = search::find_ci_ranges("Привет, Мир! МИР", "мир");
+        assert_eq!(r.len(), 2);
+        assert_eq!(&"Привет, Мир! МИР"[r[0].0..r[0].1], "Мир");
+        assert_eq!(&"Привет, Мир! МИР"[r[1].0..r[1].1], "МИР");
+    }
+
+    #[test]
+    fn image_line_parsing() {
+        assert_eq!(editor::parse_image_line("![](.images/a.png)"), Some(".images/a.png"));
+        assert_eq!(editor::parse_image_line("  ![скрин](.images/b.jpg)  "), Some(".images/b.jpg"));
+        assert_eq!(editor::parse_image_line("просто текст"), None);
+    }
+
+    #[test]
+    fn insert_image_clean_newlines() {
+        let mut st = EditorState::default();
+        let mut text = "Строка 1".to_string();
+        st.insert_image_link(&mut text, ".images/x.png");
+        assert_eq!(text, "Строка 1\n![](.images/x.png)");
+    }
+}
