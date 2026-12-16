@@ -137,12 +137,17 @@ fn split_doc(text: &str) -> ParsedDoc {
 fn rebuild_doc(doc: &ParsedDoc, edited_text: Option<usize>, delete_image: Option<usize>) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for i in 0..doc.texts.len() {
-        let include = if edited_text == Some(i) {
-            !doc.texts[i].is_empty()
-        } else {
-            doc.had[i]
-        };
-        if include {
+        if edited_text == Some(i) {
+            if !doc.texts[i].is_empty() {
+                // Если до правки блока не было (пустая прокладка у края/между картинками)
+                // и пользователь нажал Enter, вставляем ровно 1 пустую строку, а не 2.
+                if !doc.had[i] && doc.texts[i] == "\n" {
+                    parts.push("");
+                } else {
+                    parts.push(&doc.texts[i]);
+                }
+            }
+        } else if doc.had[i] {
             parts.push(&doc.texts[i]);
         }
         if i < doc.images.len() && delete_image != Some(i) {
@@ -217,6 +222,9 @@ fn make_layout_job(
 
     let mut last = 0;
     for (s, e) in ranges {
+        if s < last || e > text.len() || s > e {
+            continue;
+        }
         if s > last {
             job.append(&text[last..s], 0.0, normal.clone());
         }
@@ -310,6 +318,7 @@ pub fn show(
             let mut doc = split_doc(text);
             let mut edited_idx: Option<usize> = None;
             let mut delete_img: Option<usize> = None;
+            let mut retry_img: Option<PathBuf> = None;
             let total_texts = doc.texts.len();
 
             for i in 0..total_texts {
@@ -387,11 +396,16 @@ pub fn show(
                             img_resp.on_hover_text(format!("{img_rel} (ПКМ — меню, двойной клик — крупно)"))
                         }
                         CachedImage::Error(err) => {
-                            let r = ui.add(
+                            let r = ui.add_sized(
+                                [max_w, 26.0],
                                 egui::Button::new(format!("🖼 Не удалось загрузить {img_rel}: {err}"))
+                                    .truncate()
                                     .sense(Sense::click()),
                             );
-                            r
+                            if r.clicked() {
+                                retry_img = Some(full.clone());
+                            }
+                            r.on_hover_text("Нажми, чтобы попробовать загрузить снова")
                         }
                     };
                     if scroll_target == Some(*img_line) {
@@ -400,6 +414,10 @@ pub fn show(
                     resp.context_menu(|ui| {
                         if ui.button("🔍 Показать крупно").clicked() {
                             state.lightbox = Some(full.clone());
+                            ui.close();
+                        }
+                        if ui.button("🔄 Перезагрузить").clicked() {
+                            retry_img = Some(full.clone());
                             ui.close();
                         }
                         if ui.button("🗑 Удалить из текста").clicked() {
@@ -411,6 +429,9 @@ pub fn show(
                 }
             }
 
+            if let Some(p) = retry_img {
+                state.textures.remove(&p);
+            }
             if edited_idx.is_some() || delete_img.is_some() {
                 *text = rebuild_doc(&doc, edited_idx, delete_img);
                 changed = true;

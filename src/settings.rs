@@ -69,10 +69,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn editor_font(&self) -> egui::FontId {
+        let size = self.font_size.clamp(10.0, 32.0);
         if self.monospace {
-            egui::FontId::monospace(self.font_size)
+            egui::FontId::monospace(size)
         } else {
-            egui::FontId::proportional(self.font_size)
+            egui::FontId::proportional(size)
         }
     }
 }
@@ -255,6 +256,7 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
     let p = palette(kind);
     let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.override_text_color = Some(p.text);
+    v.weak_text_color = Some(p.weak);
     v.panel_fill = p.panel;
     v.window_fill = p.panel;
     v.extreme_bg_color = p.bg;

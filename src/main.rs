@@ -125,6 +125,8 @@ struct App {
     search_hits: Vec<SearchHit>,
 
     dialog: Dialog,
+    dialog_error: String,
+    dialog_focus: bool,
     status: String,
 
     /// Фоновые диалоги выбора папки / картинок (чтобы интерфейс не зависал).
@@ -155,6 +157,8 @@ impl App {
             search_cache_key: String::new(),
             search_hits: Vec::new(),
             dialog: Dialog::None,
+            dialog_error: String::new(),
+            dialog_focus: false,
             status: String::new(),
             folder_picker: None,
             image_picker: None,
@@ -233,12 +237,18 @@ impl App {
         }
     }
 
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.dialog = dialog;
+        self.dialog_error.clear();
+        self.dialog_focus = true;
+    }
+
     fn save_current(&mut self) {
         if !self.dirty {
             return;
         }
         if let (Some(folder), Some(name)) = (&self.folder, &self.open_file) {
-            match std::fs::write(storage::abs(folder, name), &self.text) {
+            match storage::write_atomic(&storage::abs(folder, name), self.text.as_bytes()) {
                 Ok(()) => {
                     self.dirty = false;
                     self.status = format!("Сохранено: {}", storage::display_name(name));
@@ -255,7 +265,7 @@ impl App {
         }
         self.save_current();
         let Some(folder) = &self.folder else { return };
-        match std::fs::read_to_string(storage::abs(folder, rel)) {
+        match storage::read_text(&storage::abs(folder, rel)) {
             Ok(t) => {
                 self.text = t;
                 self.open_file = Some(rel.to_string());
@@ -308,7 +318,7 @@ impl App {
         if new == old {
             return Ok(());
         }
-        if storage::abs(&folder, &new).exists() {
+        if new.to_lowercase() != old.to_lowercase() && storage::abs(&folder, &new).exists() {
             return Err("Файл с таким именем уже есть".into());
         }
         if self.open_file.as_deref() == Some(old) {
@@ -332,7 +342,7 @@ impl App {
         if new_dir == old_dir {
             return Ok(());
         }
-        if storage::abs(&folder, &new_dir).exists() {
+        if new_dir.to_lowercase() != old_dir.to_lowercase() && storage::abs(&folder, &new_dir).exists() {
             return Err("Папка с таким именем уже есть".into());
         }
         self.save_current();
@@ -402,38 +412,48 @@ impl App {
 
     fn delete_file(&mut self, rel: &str) {
         let Some(folder) = self.folder.clone() else { return };
-        if self.open_file.as_deref() == Some(rel) {
-            self.open_file = None;
-            self.text.clear();
-            self.dirty = false;
-        }
-        if let Err(e) = std::fs::remove_file(storage::abs(&folder, rel)) {
-            self.status = format!("Не удалось удалить: {e}");
+        match std::fs::remove_file(storage::abs(&folder, rel)) {
+            Ok(()) => {
+                if self.open_file.as_deref() == Some(rel) {
+                    self.open_file = None;
+                    self.text.clear();
+                    self.dirty = false;
+                }
+            }
+            Err(e) => self.status = format!("Не удалось удалить: {e}"),
         }
         self.refresh();
     }
 
-    fn delete_dir(&mut self, rel: &str) {
+    fn delete_dir(&mut self, rel: &str, only_if_empty: bool) {
         let Some(folder) = self.folder.clone() else { return };
-        let pre = format!("{rel}/");
-        if self.open_file.as_deref().is_some_and(|f| f.starts_with(&pre)) {
-            self.open_file = None;
-            self.text.clear();
-            self.dirty = false;
-        }
-        if let Err(e) = std::fs::remove_dir_all(storage::abs(&folder, rel)) {
-            self.status = format!("Не удалось удалить папку: {e}");
+        let path = storage::abs(&folder, rel);
+        let res = if only_if_empty {
+            std::fs::remove_dir(&path)
+        } else {
+            std::fs::remove_dir_all(&path)
+        };
+        match res {
+            Ok(()) => {
+                let pre = format!("{rel}/");
+                if self.open_file.as_deref().is_some_and(|f| f.starts_with(&pre)) {
+                    self.open_file = None;
+                    self.text.clear();
+                    self.dirty = false;
+                }
+            }
+            Err(e) => self.status = format!("Не удалось удалить папку: {e}"),
         }
         self.refresh();
     }
 
     fn request_delete_dir(&mut self, rel: String) {
-        let count = self.tree.find(&rel).map(|d| d.count_files()).unwrap_or(0);
-        let has_subdirs = self.tree.find(&rel).is_some_and(|d| !d.dirs.is_empty());
-        if count == 0 && !has_subdirs {
-            self.delete_dir(&rel);
-        } else {
-            self.dialog = Dialog::DeleteDir { path: rel, file_count: count };
+        let Some(folder) = &self.folder else { return };
+        let abs = storage::abs(folder, &rel);
+        match storage::count_disk_entries(&abs) {
+            Ok(0) => self.delete_dir(&rel, true),
+            Ok(count) => self.open_dialog(Dialog::DeleteDir { path: rel, file_count: count }),
+            Err(e) => self.status = format!("Не удалось проверить папку: {e}"),
         }
     }
 
@@ -449,21 +469,21 @@ impl App {
                 self.view.focus_on = Some(f);
             }
             TreeAction::NewFile(dir) => {
-                self.dialog = Dialog::NewFile { dir, name: String::new(), pos: None };
+                self.open_dialog(Dialog::NewFile { dir, name: String::new(), pos: None });
             }
             TreeAction::NewDir(parent) => {
-                self.dialog = Dialog::NewDir { parent, name: String::new() };
+                self.open_dialog(Dialog::NewDir { parent, name: String::new() });
             }
             TreeAction::RenameFile(f) => {
                 let name = storage::display_name(&f).to_string();
-                self.dialog = Dialog::RenameFile { old: f, name };
+                self.open_dialog(Dialog::RenameFile { old: f, name });
             }
             TreeAction::RenameDir(d) => {
                 let name = storage::base_name(&d).to_string();
-                self.dialog = Dialog::RenameDir { old: d, name };
+                self.open_dialog(Dialog::RenameDir { old: d, name });
             }
             TreeAction::DeleteFile(f) => {
-                self.dialog = Dialog::DeleteFile { name: f };
+                self.open_dialog(Dialog::DeleteFile { name: f });
             }
             TreeAction::DeleteDir(d) => self.request_delete_dir(d),
             TreeAction::MoveFile { file, target_dir } => {
@@ -619,10 +639,10 @@ impl App {
                         self.editor.clear_cache();
                     }
                     if ui.small_button("📁").on_hover_text("Новая папка").clicked() {
-                        self.dialog = Dialog::NewDir { parent: String::new(), name: String::new() };
+                        self.open_dialog(Dialog::NewDir { parent: String::new(), name: String::new() });
                     }
                     if ui.small_button("➕").on_hover_text("Новый файл").clicked() {
-                        self.dialog = Dialog::NewFile { dir: String::new(), name: String::new(), pos: None };
+                        self.open_dialog(Dialog::NewFile { dir: String::new(), name: String::new(), pos: None });
                     }
                 }
             });
@@ -1039,13 +1059,19 @@ impl App {
         if changed {
             self.dirty = true;
             self.last_edit = Instant::now();
-            self.invalidate_search();
+            if let Some(q) = &highlight {
+                if self.search_cache_key == *q {
+                    search::update_file_hits(&mut self.search_hits, &name, &self.text, q);
+                }
+            }
         }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let mut action: Option<Box<dyn FnOnce(&mut App) -> Result<(), String>>> = None;
+        let focus = std::mem::take(&mut self.dialog_focus);
+        let err_msg = self.dialog_error.clone();
 
         match &mut self.dialog {
             Dialog::None => return,
@@ -1056,7 +1082,12 @@ impl App {
                         ui.weak(format!("В папке: {dir}"));
                     }
                     let r = ui.text_edit_singleline(name);
-                    r.request_focus();
+                    if focus {
+                        r.request_focus();
+                    }
+                    if !err_msg.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, &err_msg);
+                    }
                     ui.horizontal(|ui| {
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui.button("Создать").clicked() || enter {
@@ -1076,7 +1107,12 @@ impl App {
                         ui.weak(format!("Внутри: {parent}"));
                     }
                     let r = ui.text_edit_singleline(name);
-                    r.request_focus();
+                    if focus {
+                        r.request_focus();
+                    }
+                    if !err_msg.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, &err_msg);
+                    }
                     ui.horizontal(|ui| {
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui.button("Создать").clicked() || enter {
@@ -1093,7 +1129,12 @@ impl App {
                 egui::Modal::new(egui::Id::unique("dlg_rename")).show(ctx, |ui| {
                     ui.heading("Переименовать файл");
                     let r = ui.text_edit_singleline(name);
-                    r.request_focus();
+                    if focus {
+                        r.request_focus();
+                    }
+                    if !err_msg.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, &err_msg);
+                    }
                     ui.horizontal(|ui| {
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui.button("Готово").clicked() || enter {
@@ -1110,7 +1151,12 @@ impl App {
                 egui::Modal::new(egui::Id::unique("dlg_rename_dir")).show(ctx, |ui| {
                     ui.heading("Переименовать папку");
                     let r = ui.text_edit_singleline(name);
-                    r.request_focus();
+                    if focus {
+                        r.request_focus();
+                    }
+                    if !err_msg.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, &err_msg);
+                    }
                     ui.horizontal(|ui| {
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui.button("Готово").clicked() || enter {
@@ -1148,14 +1194,14 @@ impl App {
                 egui::Modal::new(egui::Id::unique("dlg_delete_dir")).show(ctx, |ui| {
                     ui.heading("Удалить папку?");
                     ui.label(format!(
-                        "Папка «{}» не пустая (файлов внутри: {file_count}).\nУдалить её вместе со всем содержимым?",
+                        "Папка «{}» не пустая (элементов внутри: {file_count}).\nУдалить её вместе со всем содержимым?",
                         storage::base_name(path)
                     ));
                     ui.horizontal(|ui| {
                         if ui.button("Удалить всё").clicked() {
                             let p = path.clone();
                             action = Some(Box::new(move |a| {
-                                a.delete_dir(&p);
+                                a.delete_dir(&p, false);
                                 Ok(())
                             }));
                         }
@@ -1172,11 +1218,17 @@ impl App {
         if let Some(act) = action {
             match act(self) {
                 Ok(()) => close = true,
-                Err(e) => self.status = e,
+                Err(e) => {
+                    self.dialog_error = e.clone();
+                    self.status = e;
+                    self.dialog_focus = true;
+                }
             }
         }
         if close {
             self.dialog = Dialog::None;
+            self.dialog_error.clear();
+            self.dialog_focus = false;
         }
     }
 }
@@ -1187,25 +1239,29 @@ impl eframe::App for App {
         self.poll_folder_picker();
         self.poll_image_picker();
 
-        // горячие клавиши
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S))) {
-            self.save_current();
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B))) {
-            self.show_sidebar = !self.show_sidebar;
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::M))) {
-            self.tab = if self.tab == Tab::Map { Tab::Editor } else { Tab::Map };
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
-            self.show_sidebar = true;
-            self.search_focus = true;
+        // горячие клавиши (не срабатывают поверх модальных диалогов)
+        let no_dialog = matches!(self.dialog, Dialog::None);
+        if no_dialog {
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S))) {
+                self.save_current();
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B))) {
+                self.show_sidebar = !self.show_sidebar;
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::M))) {
+                self.tab = if self.tab == Tab::Map { Tab::Editor } else { Tab::Map };
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
+                self.show_sidebar = true;
+                self.search_focus = true;
+            }
         }
 
         // Вставка картинки из буфера обмена (Ctrl+V)
         if self.tab == Tab::Editor
             && self.open_file.is_some()
-            && matches!(self.dialog, Dialog::None)
+            && no_dialog
+            && !self.show_settings
         {
             if let Some(img) = editor::take_pasted_image(&ctx) {
                 if let Some(folder) = self.folder.clone() {
@@ -1293,18 +1349,18 @@ impl eframe::App for App {
                         self.open(&f);
                     }
                     if let Some(f) = out.delete {
-                        self.dialog = Dialog::DeleteFile { name: f };
+                        self.open_dialog(Dialog::DeleteFile { name: f });
                     }
                     if let Some(f) = out.rename {
                         let name = storage::display_name(&f).to_string();
-                        self.dialog = Dialog::RenameFile { old: f, name };
+                        self.open_dialog(Dialog::RenameFile { old: f, name });
                     }
                     if let Some(p) = out.new_file_at {
-                        self.dialog = Dialog::NewFile {
+                        self.open_dialog(Dialog::NewFile {
                             dir: String::new(),
                             name: String::new(),
                             pos: Some(p),
-                        };
+                        });
                     }
                 }
             }
@@ -1327,7 +1383,10 @@ impl eframe::App for App {
             );
         }
 
-        if settings::window(&ctx, &mut self.show_settings, &mut self.settings) {
+        let prev_theme = self.settings.theme;
+        if settings::window(&ctx, &mut self.show_settings, &mut self.settings)
+            && self.settings.theme != prev_theme
+        {
             settings::apply(&ctx, self.settings.theme);
         }
 
@@ -1394,5 +1453,33 @@ mod tests {
         let mut text = "Строка 1".to_string();
         st.insert_image_link(&mut text, ".images/x.png");
         assert_eq!(text, "Строка 1\n![](.images/x.png)");
+    }
+
+    #[test]
+    fn search_unicode_expansion_no_overlap() {
+        // Турецкая 'İ' в нижнем регистре даёт два символа ('i' + U+0307) — диапазоны не должны пересекаться
+        let s = "İİ test";
+        let ranges = search::find_ci_ranges(s, "i");
+        for w in ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "пересечение диапазонов: {ranges:?}");
+        }
+    }
+
+    #[test]
+    fn storage_abs_blocks_traversal() {
+        let root = std::path::Path::new("/tmp/notes");
+        let p = storage::abs(root, "../../etc/passwd");
+        assert!(p.starts_with(root));
+        let p2 = storage::abs(root, "C:/Windows/win.ini");
+        assert!(p2.starts_with(root));
+    }
+
+    #[test]
+    fn storage_rejects_windows_reserved_and_trailing_dot() {
+        assert!(storage::file_name_from_input("CON").is_err());
+        assert!(storage::file_name_from_input("nul.txt").is_err());
+        assert!(storage::dir_name_from_input("folder.").is_err());
+        assert!(storage::dir_name_from_input("bad\nname").is_err());
+        assert_eq!(storage::file_name_from_input("Нормально").unwrap(), "Нормально.txt");
     }
 }

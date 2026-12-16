@@ -143,31 +143,27 @@ pub fn show(
     // ---- центрирование на файле ----
     if let Some(f) = view.focus_on.take() {
         if let Some(p) = map.nodes.get(&f) {
-            view.pan = -(vec2(p[0] + NODE_MIN_W / 2.0, p[1] + NODE_H / 2.0)) * view.zoom;
+            let font0 = FontId::proportional(FONT * view.zoom);
+            let w = painter
+                .layout_no_wrap(display_name(&f).to_string(), font0, Color32::WHITE)
+                .size()
+                .x;
+            let node_w = (w / view.zoom + 28.0).max(NODE_MIN_W);
+            view.pan = -(vec2(p[0] + node_w / 2.0, p[1] + NODE_H / 2.0)) * view.zoom;
         }
     }
 
-    // ---- перемещение и масштаб ----
+    // ---- перемещение холста ----
     if canvas.dragged() {
         view.pan += canvas.drag_delta();
     }
-    if let Some(ptr) = pointer.filter(|p| area.contains(*p)) {
-        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-        let factor = pinch * (scroll * 0.0015).exp();
-        if (factor - 1.0).abs() > 1e-4 {
-            let origin = area.center() + view.pan;
-            let world = (ptr - origin) / view.zoom;
-            view.zoom = (view.zoom * factor).clamp(0.2, 3.0);
-            view.pan = ptr - area.center() - world * view.zoom;
-        }
-    }
 
-    let zoom = view.zoom;
-    let origin = area.center() + view.pan;
-    let font = FontId::proportional(FONT * zoom);
+    let mut zoom = view.zoom;
+    let mut origin = area.center() + view.pan;
+    let mut font = FontId::proportional(FONT * zoom);
 
     // прямоугольник карточки на экране
-    let node_rect = |name: &str, p: [f32; 2]| -> Rect {
+    let calc_node_rect = |name: &str, p: [f32; 2], origin: Pos2, zoom: f32, font: &FontId| -> Rect {
         let w = painter
             .layout_no_wrap(display_name(name).to_string(), font.clone(), Color32::WHITE)
             .size()
@@ -179,8 +175,10 @@ pub fn show(
     // ---- взаимодействие с карточками ----
     let names: Vec<String> = map.nodes.keys().cloned().collect();
     let mut hovered_node = false;
+    let mut hovered_card: Option<String> = None;
+    let kb_busy = ui.ctx().egui_wants_keyboard_input();
     for name in &names {
-        let rect = node_rect(name, map.nodes[name]);
+        let rect = calc_node_rect(name, map.nodes[name], origin, zoom, &font);
         let id = ui.scope_id().with(("node", name));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
         let handle = Rect::from_center_size(pos2(rect.right(), rect.center().y), Vec2::splat(16.0 * zoom.max(0.6)));
@@ -188,6 +186,7 @@ pub fn show(
 
         if resp.hovered() {
             hovered_node = true;
+            hovered_card = Some(name.clone());
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         if resp.dragged() {
@@ -204,7 +203,7 @@ pub fn show(
         if resp.clicked() {
             out.open = Some(name.clone());
         }
-        if resp.hovered() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if resp.hovered() && !kb_busy && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
             out.delete = Some(name.clone());
         }
         resp.context_menu(|ui| {
@@ -238,9 +237,10 @@ pub fn show(
         }
         if hresp.drag_stopped() {
             if let (Some(from), Some(ptr)) = (view.edge_from.take(), pointer) {
+                // rfind — верхняя видимая карточка при наложении
                 let target = names
                     .iter()
-                    .find(|n| **n != from && node_rect(n, map.nodes[*n]).contains(ptr));
+                    .rfind(|n| **n != from && calc_node_rect(n, map.nodes[*n], origin, zoom, &font).contains(ptr));
                 if let Some(to) = target {
                     let edge = (from, to.clone());
                     if !map.edges.contains(&edge) {
@@ -252,11 +252,27 @@ pub fn show(
         }
     }
 
-    // актуальные прямоугольники после перетаскивания
+    // ---- масштаб (только когда курсор реально над картой, не над окнами/меню) ----
+    if canvas.hovered() || hovered_node {
+        if let Some(ptr) = pointer {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = pinch * (scroll * 0.0015).exp();
+            if (factor - 1.0).abs() > 1e-4 {
+                let world = (ptr - origin) / view.zoom;
+                view.zoom = (view.zoom * factor).clamp(0.2, 3.0);
+                view.pan = ptr - area.center() - world * view.zoom;
+                zoom = view.zoom;
+                origin = area.center() + view.pan;
+                font = FontId::proportional(FONT * zoom);
+            }
+        }
+    }
+
+    // актуальные прямоугольники после перетаскивания и масштаба
     let rects: BTreeMap<&str, Rect> = map
         .nodes
         .iter()
-        .map(|(n, p)| (n.as_str(), node_rect(n, *p)))
+        .map(|(n, p)| (n.as_str(), calc_node_rect(n, *p, origin, zoom, &font)))
         .collect();
 
     // ---- поиск стрелки под курсором ----
@@ -265,7 +281,8 @@ pub fn show(
             let (Some(ra), Some(rb)) = (rects.get(a.as_str()), rects.get(b.as_str())) else {
                 return false;
             };
-            let (pa, pb) = edge_points(*ra, *rb);
+            let has_reverse = map.edges.iter().any(|(x, y)| x == b && y == a);
+            let (pa, pb) = edge_points(*ra, *rb, has_reverse, zoom);
             dist_to_segment(ptr, pa, pb) < 6.0
         })
     });
@@ -312,7 +329,8 @@ pub fn show(
         let (Some(ra), Some(rb)) = (rects.get(a.as_str()), rects.get(b.as_str())) else {
             continue;
         };
-        let (pa, pb) = edge_points(*ra, *rb);
+        let has_reverse = map.edges.iter().any(|(x, y)| x == b && y == a);
+        let (pa, pb) = edge_points(*ra, *rb, has_reverse, zoom);
         let color = if edge_under_pointer == Some(i) { edge_hover } else { pal.accent2 };
         draw_arrow(&painter, pa, pb, color, zoom, pal.glow);
     }
@@ -329,7 +347,7 @@ pub fn show(
     let small = FontId::proportional((11.0 * zoom).max(6.0));
     for (name, rect) in &rects {
         let is_current = current == Some(*name);
-        let hovered = pointer.is_some_and(|p| rect.contains(p));
+        let hovered = hovered_card.as_deref() == Some(*name);
         let fill = if hovered { pal.node_hover } else { pal.node };
         let stroke_color = if is_current { pal.accent } else { pal.node_stroke };
         if pal.glow {
@@ -390,8 +408,20 @@ pub fn show(
 }
 
 /// Точки начала и конца стрелки — на границах карточек.
-fn edge_points(a: Rect, b: Rect) -> (Pos2, Pos2) {
-    (border_point(a, b.center()), border_point(b, a.center()))
+/// Если есть встречная стрелка, смещаем обе вбок, чтобы не накладывались.
+fn edge_points(a: Rect, b: Rect, offset_side: bool, zoom: f32) -> (Pos2, Pos2) {
+    let mut pa = border_point(a, b.center());
+    let mut pb = border_point(b, a.center());
+    if offset_side {
+        let v = b.center() - a.center();
+        if v.length_sq() > 1e-4 {
+            let d = v.normalized();
+            let shift = vec2(-d.y, d.x) * (6.0 * zoom.max(0.5));
+            pa += shift;
+            pb += shift;
+        }
+    }
+    (pa, pb)
 }
 
 fn border_point(r: Rect, toward: Pos2) -> Pos2 {
@@ -431,9 +461,12 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 fn draw_grid(painter: &egui::Painter, area: Rect, origin: Pos2, zoom: f32, color: Color32) {
-    let step = 40.0 * zoom;
-    if step < 12.0 {
+    let mut step = 40.0 * zoom;
+    if step <= 0.1 {
         return;
+    }
+    while step < 24.0 {
+        step *= 2.0;
     }
     let start_x = origin.x - ((origin.x - area.left()) / step).floor() * step;
     let start_y = origin.y - ((origin.y - area.top()) / step).floor() * step;

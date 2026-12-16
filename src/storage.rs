@@ -36,16 +36,6 @@ impl Dir {
             d.all_dirs(out);
         }
     }
-    /// Сколько файлов внутри (рекурсивно).
-    pub fn count_files(&self) -> usize {
-        self.files.len() + self.dirs.iter().map(|d| d.count_files()).sum::<usize>()
-    }
-    pub fn find(&self, path: &str) -> Option<&Dir> {
-        if self.path == path {
-            return Some(self);
-        }
-        self.dirs.iter().find_map(|d| d.find(path))
-    }
 }
 
 pub fn join(dir: &str, name: &str) -> String {
@@ -68,12 +58,53 @@ pub fn display_name(path: &str) -> &str {
     Path::new(base).file_stem().and_then(|s| s.to_str()).unwrap_or(base)
 }
 
+/// Безопасно собирает абсолютный путь внутри `folder` (без выхода через `..` или буквы дисков).
 pub fn abs(folder: &Path, rel: &str) -> PathBuf {
     let mut p = folder.to_path_buf();
-    for part in rel.split('/').filter(|s| !s.is_empty()) {
+    for part in rel.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+            continue;
+        }
         p.push(part);
     }
     p
+}
+
+/// Читает текстовый файл и приводит Windows-переносы `\r\n` к `\n`.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    let s = std::fs::read_to_string(path)?;
+    if s.contains('\r') {
+        Ok(s.replace("\r\n", "\n").replace('\r', ""))
+    } else {
+        Ok(s)
+    }
+}
+
+/// Атомарная запись через временный файл (защита от обнуления при внезапном падении).
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let Some(dir) = path.parent() else {
+        return std::fs::write(path, data);
+    };
+    let tmp = dir.join(format!(".notemap-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, data)?;
+    }
+    Ok(())
+}
+
+/// Считает реальное число файлов/папок внутри директории на диске (включая скрытые и не-`.txt`).
+pub fn count_disk_entries(dir: &Path) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        total += 1;
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            total += count_disk_entries(&entry.path()).unwrap_or(0);
+        }
+    }
+    Ok(total)
 }
 
 fn is_hidden(name: &str) -> bool {
@@ -99,9 +130,10 @@ fn scan_dir(abs_dir: &Path, rel: String, depth: usize) -> Dir {
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
             dir.dirs.push(scan_dir(&e.path(), join(&rel, &name), depth + 1));
-        } else if Path::new(&name)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case(EXT))
+        } else if ft.is_file()
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case(EXT))
         {
             dir.files.push(join(&rel, &name));
         }
@@ -111,12 +143,30 @@ fn scan_dir(abs_dir: &Path, rel: String, depth: usize) -> Dir {
     dir
 }
 
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("Имя не может быть пустым".into());
     }
-    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) || name.starts_with('.') {
+    if name.chars().any(|c| c.is_control())
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.starts_with('.')
+        || name.ends_with('.')
+    {
         return Err("Недопустимые символы в имени".into());
+    }
+    if is_windows_reserved(name) {
+        return Err("Это системное имя зарезервировано в Windows".into());
     }
     Ok(())
 }
@@ -148,7 +198,7 @@ pub fn load_map(folder: &Path) -> MapData {
 
 pub fn save_map(folder: &Path, map: &MapData) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(map)?;
-    std::fs::write(folder.join(MAP_FILE), json)
+    write_atomic(&folder.join(MAP_FILE), json.as_bytes())
 }
 
 // ---------- картинки ----------
@@ -179,11 +229,13 @@ fn free_image_name(folder: &Path, stem: &str, ext: &str) -> String {
 /// Копирует картинку в .images. Возвращает относительный путь для ссылки.
 pub fn import_image(folder: &Path, src: &Path) -> Result<String, String> {
     std::fs::create_dir_all(folder.join(IMAGES_DIR)).map_err(|e| e.to_string())?;
-    // если картинка уже лежит в .images — просто ссылаемся на неё
+    // если картинка уже лежит в .images и имя безопасно для ссылки — просто ссылаемся на неё
     if let (Ok(a), Ok(b)) = (src.parent().unwrap_or(src).canonicalize(), folder.join(IMAGES_DIR).canonicalize()) {
         if a == b {
             if let Some(n) = src.file_name().and_then(|n| n.to_str()) {
-                return Ok(format!("{IMAGES_DIR}/{n}"));
+                if !n.contains(')') {
+                    return Ok(format!("{IMAGES_DIR}/{n}"));
+                }
             }
         }
     }

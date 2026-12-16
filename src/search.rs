@@ -37,8 +37,8 @@ pub fn parse(query: &str) -> SearchMode<'_> {
     }
 }
 
-/// Возвращает байтовые диапазоны всех вхождений `needle` в `haystack` без учёта регистра.
-/// Безопасно работает с кириллицей и любым UTF-8.
+/// Возвращает непересекающиеся байтовые диапазоны всех вхождений `needle` в `haystack`
+/// без учёта регистра. Безопасно работает с кириллицей и любым UTF-8.
 pub fn find_ci_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     let needle_low = needle.to_lowercase();
     if needle_low.is_empty() || haystack.is_empty() {
@@ -60,13 +60,17 @@ pub fn find_ci_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     }
     let mut out = Vec::new();
     let mut pos = 0;
+    let mut prev_end = 0;
     while let Some(rel) = lower[pos..].find(&needle_low) {
         let start = pos + rel;
         let end = start + needle_low.len();
         if start < map.len() && end > 0 && end <= map.len() {
             let orig_start = map[start].0;
             let orig_end = map[end - 1].1;
-            out.push((orig_start, orig_end));
+            if orig_start >= prev_end && orig_end > orig_start {
+                out.push((orig_start, orig_end));
+                prev_end = orig_end;
+            }
         }
         pos = end;
     }
@@ -75,6 +79,23 @@ pub fn find_ci_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
 
 pub fn contains_ci(haystack: &str, needle: &str) -> bool {
     !find_ci_ranges(haystack, needle).is_empty()
+}
+
+fn collect_file_hits(file: &str, text: &str, needle: &str, out: &mut Vec<SearchHit>, limit: usize) {
+    for (line_no, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let ranges = find_ci_ranges(line, needle);
+        if let Some(&(start, _)) = ranges.first() {
+            out.push(SearchHit {
+                file: file.to_string(),
+                line_no,
+                snippet: make_snippet(line, start),
+            });
+            if out.len() >= limit {
+                return;
+            }
+        }
+    }
 }
 
 pub fn search_content(
@@ -90,27 +111,31 @@ pub fn search_content(
         let text = if open_file == Some(file.as_str()) {
             open_text
         } else {
-            let Ok(s) = std::fs::read_to_string(storage::abs(folder, file)) else {
+            let Ok(s) = storage::read_text(&storage::abs(folder, file)) else {
                 continue;
             };
             owned = s;
             &owned
         };
-        for (line_no, line) in text.lines().enumerate() {
-            let ranges = find_ci_ranges(line, needle);
-            if let Some(&(start, _)) = ranges.first() {
-                hits.push(SearchHit {
-                    file: file.clone(),
-                    line_no,
-                    snippet: make_snippet(line, start),
-                });
-                if hits.len() >= MAX_HITS {
-                    return hits;
-                }
-            }
+        collect_file_hits(file, text, needle, &mut hits, MAX_HITS);
+        if hits.len() >= MAX_HITS {
+            break;
         }
     }
     hits
+}
+
+/// Обновляет результаты поиска только для одного (открытого) файла без перечитывания диска.
+pub fn update_file_hits(hits: &mut Vec<SearchHit>, file: &str, text: &str, needle: &str) {
+    let insert_at = hits.iter().position(|h| h.file == file).unwrap_or(hits.len());
+    hits.retain(|h| h.file != file);
+    let mut fresh = Vec::new();
+    let room = MAX_HITS.saturating_sub(hits.len());
+    if room > 0 {
+        collect_file_hits(file, text, needle, &mut fresh, room);
+    }
+    let pos = insert_at.min(hits.len());
+    hits.splice(pos..pos, fresh);
 }
 
 /// Короткий фрагмент строки вокруг найденного слова.
