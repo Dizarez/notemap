@@ -69,10 +69,10 @@ impl DragItem {
         if storage::parent(p) == target_dir {
             return false;
         }
-        if let DragItem::Dir(d) = self {
-            if target_dir == d || target_dir.starts_with(&format!("{d}/")) {
-                return false;
-            }
+        if let DragItem::Dir(d) = self
+            && (target_dir == d || target_dir.starts_with(&format!("{d}/")))
+        {
+            return false;
         }
         true
     }
@@ -168,10 +168,10 @@ impl App {
             image_picker: None,
         };
         if let Some(st) = cc.storage {
-            if let Some(s) = st.get_string("settings") {
-                if let Ok(parsed) = serde_json::from_str::<Settings>(&s) {
-                    app.settings = parsed;
-                }
+            if let Some(s) = st.get_string("settings")
+                && let Ok(parsed) = serde_json::from_str::<Settings>(&s)
+            {
+                app.settings = parsed;
             }
             if let Some(v) = st.get_string("show_sidebar") {
                 app.show_sidebar = v == "1";
@@ -180,15 +180,15 @@ impl App {
                 let p = PathBuf::from(folder);
                 if p.is_dir() {
                     app.load_folder(p);
-                    if let Some(f) = st.get_string("last_file") {
-                        if app.files.contains(&f) {
-                            app.open(&f);
-                        }
+                    if let Some(f) = st.get_string("last_file")
+                        && app.files.contains(&f)
+                    {
+                        app.open(&f);
                     }
                 }
             }
         }
-        settings::apply(&cc.egui_ctx, app.settings.theme);
+        settings::apply(&cc.egui_ctx, &app.settings);
         app
     }
 
@@ -223,21 +223,21 @@ impl App {
         if self.map.sync_with_files(&self.files) {
             self.save_map();
         }
-        if let Some(f) = &self.open_file {
-            if !self.files.contains(f) {
-                self.open_file = None;
-                self.text.clear();
-                self.dirty = false;
-            }
+        if let Some(f) = &self.open_file
+            && !self.files.contains(f)
+        {
+            self.open_file = None;
+            self.text.clear();
+            self.dirty = false;
         }
         self.invalidate_search();
     }
 
     fn save_map(&mut self) {
-        if let Some(folder) = &self.folder {
-            if let Err(e) = storage::save_map(folder, &self.map) {
-                self.status = format!("Не удалось сохранить карту: {e}");
-            }
+        if let Some(folder) = &self.folder
+            && let Err(e) = storage::save_map(folder, &self.map)
+        {
+            self.status = format!("Не удалось сохранить карту: {e}");
         }
     }
 
@@ -322,14 +322,15 @@ impl App {
         if new == old {
             return Ok(());
         }
-        if new.to_lowercase() != old.to_lowercase() && storage::abs(&folder, &new).exists() {
+        let old_abs = storage::abs(&folder, old);
+        let new_abs = storage::abs(&folder, &new);
+        if new_abs.exists() && !storage::is_same_disk_entry(&old_abs, &new_abs) {
             return Err("Файл с таким именем уже есть".into());
         }
         if self.open_file.as_deref() == Some(old) {
             self.save_current();
         }
-        std::fs::rename(storage::abs(&folder, old), storage::abs(&folder, &new))
-            .map_err(|e| e.to_string())?;
+        std::fs::rename(&old_abs, &new_abs).map_err(|e| e.to_string())?;
         self.map.rename(old, &new);
         if self.open_file.as_deref() == Some(old) {
             self.open_file = Some(new);
@@ -346,18 +347,19 @@ impl App {
         if new_dir == old_dir {
             return Ok(());
         }
-        if new_dir.to_lowercase() != old_dir.to_lowercase() && storage::abs(&folder, &new_dir).exists() {
+        let old_abs = storage::abs(&folder, old_dir);
+        let new_abs = storage::abs(&folder, &new_dir);
+        if new_abs.exists() && !storage::is_same_disk_entry(&old_abs, &new_abs) {
             return Err("Папка с таким именем уже есть".into());
         }
         self.save_current();
-        std::fs::rename(storage::abs(&folder, old_dir), storage::abs(&folder, &new_dir))
-            .map_err(|e| e.to_string())?;
+        std::fs::rename(&old_abs, &new_abs).map_err(|e| e.to_string())?;
         self.map.rename_dir(old_dir, &new_dir);
         let pre = format!("{old_dir}/");
-        if let Some(open) = &mut self.open_file {
-            if let Some(rest) = open.strip_prefix(&pre) {
-                *open = format!("{new_dir}/{rest}");
-            }
+        if let Some(open) = &mut self.open_file
+            && let Some(rest) = open.strip_prefix(&pre)
+        {
+            *open = format!("{new_dir}/{rest}");
         }
         self.save_map();
         self.refresh();
@@ -404,10 +406,10 @@ impl App {
             .map_err(|e| e.to_string())?;
         self.map.rename_dir(old_dir, &new_dir);
         let pre = format!("{old_dir}/");
-        if let Some(open) = &mut self.open_file {
-            if let Some(rest) = open.strip_prefix(&pre) {
-                *open = format!("{new_dir}/{rest}");
-            }
+        if let Some(open) = &mut self.open_file
+            && let Some(rest) = open.strip_prefix(&pre)
+        {
+            *open = format!("{new_dir}/{rest}");
         }
         self.save_map();
         self.refresh();
@@ -416,7 +418,12 @@ impl App {
 
     fn delete_file(&mut self, rel: &str) {
         let Some(folder) = self.folder.clone() else { return };
-        match std::fs::remove_file(storage::abs(&folder, rel)) {
+        let path = storage::abs(&folder, rel);
+        if rel.is_empty() || path == folder {
+            self.status = "Недопустимый путь для удаления".into();
+            return;
+        }
+        match std::fs::remove_file(&path) {
             Ok(()) => {
                 if self.open_file.as_deref() == Some(rel) {
                     self.open_file = None;
@@ -432,6 +439,10 @@ impl App {
     fn delete_dir(&mut self, rel: &str, only_if_empty: bool) {
         let Some(folder) = self.folder.clone() else { return };
         let path = storage::abs(&folder, rel);
+        if rel.is_empty() || path == folder {
+            self.status = "Недопустимый путь для удаления".into();
+            return;
+        }
         let res = if only_if_empty {
             std::fs::remove_dir(&path)
         } else {
@@ -454,6 +465,10 @@ impl App {
     fn request_delete_dir(&mut self, rel: String) {
         let Some(folder) = &self.folder else { return };
         let abs = storage::abs(folder, &rel);
+        if rel.is_empty() || abs == *folder {
+            self.status = "Недопустимый путь для удаления".into();
+            return;
+        }
         match storage::count_disk_entries(&abs) {
             Ok(0) => self.delete_dir(&rel, true),
             Ok(count) => self.open_dialog(Dialog::DeleteDir { path: rel, file_count: count }),
@@ -696,31 +711,31 @@ impl App {
         let mut action: Option<TreeAction> = None;
 
         // Зона сброса «В корень» при перетаскивании из подпапки
-        if let Some(dragged) = egui::DragAndDrop::payload::<DragItem>(ui.ctx()) {
-            if dragged.can_move_to("") {
-                let (r, dropped) = ui.dnd_drop_zone::<DragItem, _>(
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(6, 4))
-                        .corner_radius(CornerRadius::same(4))
-                        .stroke(Stroke::new(1.0, pal.accent)),
-                    |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label("📥 В корень");
-                    },
-                );
-                let _ = r;
-                if let Some(item) = dropped {
-                    match item.as_ref() {
-                        DragItem::File(f) => {
-                            action = Some(TreeAction::MoveFile { file: f.clone(), target_dir: String::new() });
-                        }
-                        DragItem::Dir(d) => {
-                            action = Some(TreeAction::MoveDir { dir: d.clone(), target_dir: String::new() });
-                        }
+        if let Some(dragged) = egui::DragAndDrop::payload::<DragItem>(ui.ctx())
+            && dragged.can_move_to("")
+        {
+            let (r, dropped) = ui.dnd_drop_zone::<DragItem, _>(
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .corner_radius(CornerRadius::same(4))
+                    .stroke(Stroke::new(1.0, pal.accent)),
+                |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label("📥 В корень");
+                },
+            );
+            let _ = r;
+            if let Some(item) = dropped {
+                match item.as_ref() {
+                    DragItem::File(f) => {
+                        action = Some(TreeAction::MoveFile { file: f.clone(), target_dir: String::new() });
+                    }
+                    DragItem::Dir(d) => {
+                        action = Some(TreeAction::MoveDir { dir: d.clone(), target_dir: String::new() });
                     }
                 }
-                ui.add_space(4.0);
             }
+            ui.add_space(4.0);
         }
 
         let query = self.search_query.clone();
@@ -758,23 +773,25 @@ impl App {
                 }
             }
             SearchMode::InContent(q) => {
-                if self.search_cache_key != q {
-                    if let Some(folder) = &self.folder {
-                        self.search_hits = search::search_content(
-                            folder,
-                            &self.files,
-                            self.open_file.as_deref(),
-                            &self.text,
-                            q,
-                        );
-                        self.search_cache_key = q.to_string();
-                    }
+                if self.search_cache_key != q
+                    && let Some(folder) = &self.folder
+                {
+                    self.search_hits = search::search_content(
+                        folder,
+                        &self.files,
+                        self.open_file.as_deref(),
+                        &self.text,
+                        q,
+                    );
+                    self.search_cache_key = q.to_string();
                 }
                 if self.search_hits.is_empty() {
                     ui.weak("В тексте ничего не найдено");
                 } else {
                     ui.weak(format!("Найдено: {}", self.search_hits.len()));
                     ui.add_space(2.0);
+                    let hit_font_size = (self.settings.ui_size() * 0.9).max(10.0);
+                    let hit_h = (hit_font_size * 2.7).round().max(34.0);
                     let hits = self.search_hits.clone();
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -791,10 +808,10 @@ impl App {
                                     ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                                     let btn = egui::Button::new(
                                         egui::RichText::new(format!("{title}\n{}", hit.snippet))
-                                            .size(12.5),
+                                            .size(hit_font_size),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Truncate);
-                                    ui.add_sized([ui.available_width(), 34.0], btn)
+                                    ui.add_sized([ui.available_width(), hit_h], btn)
                                 })
                                 .inner;
                             if resp.clicked() {
@@ -817,7 +834,8 @@ impl App {
                 egui::Id::unique("dnd_preview"),
             ));
             let text = item.label();
-            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), pal.text);
+            let dnd_font = self.settings.font_id((self.settings.ui_size() * 0.93).max(11.0));
+            let galley = painter.layout_no_wrap(text, dnd_font, pal.text);
             let rect = egui::Rect::from_min_size(pos + vec2(14.0, 14.0), galley.size() + vec2(12.0, 8.0));
             painter.rect_filled(rect, CornerRadius::same(4), pal.panel);
             painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
@@ -837,6 +855,7 @@ impl App {
         pal: &Palette,
         action: &mut Option<TreeAction>,
     ) {
+        let row_h = (self.settings.ui_size() * 1.55).round().max(22.0);
         for sub in &dir.dirs {
             let id = ui.scope_id().with(("dir_node", &sub.path));
             let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -848,7 +867,7 @@ impl App {
             let icon = if open { "📂" } else { "📁" };
             let label = format!("{icon} {}", storage::base_name(&sub.path));
             let resp = ui.add_sized(
-                [ui.available_width(), 22.0],
+                [ui.available_width(), row_h],
                 egui::Button::selectable(false, label)
                     .truncate()
                     .sense(Sense::click_and_drag()),
@@ -859,31 +878,31 @@ impl App {
             if resp.drag_started() {
                 resp.dnd_set_drag_payload(DragItem::Dir(sub.path.clone()));
             }
-            if let Some(item) = resp.dnd_hover_payload::<DragItem>() {
-                if item.can_move_to(&sub.path) {
-                    ui.painter().rect_stroke(
-                        resp.rect,
-                        CornerRadius::same(4),
-                        Stroke::new(1.5, pal.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                }
+            if let Some(item) = resp.dnd_hover_payload::<DragItem>()
+                && item.can_move_to(&sub.path)
+            {
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, pal.accent),
+                    egui::StrokeKind::Inside,
+                );
             }
-            if let Some(item) = resp.dnd_release_payload::<DragItem>() {
-                if item.can_move_to(&sub.path) {
-                    match item.as_ref() {
-                        DragItem::File(f) => {
-                            *action = Some(TreeAction::MoveFile {
-                                file: f.clone(),
-                                target_dir: sub.path.clone(),
-                            });
-                        }
-                        DragItem::Dir(d) => {
-                            *action = Some(TreeAction::MoveDir {
-                                dir: d.clone(),
-                                target_dir: sub.path.clone(),
-                            });
-                        }
+            if let Some(item) = resp.dnd_release_payload::<DragItem>()
+                && item.can_move_to(&sub.path)
+            {
+                match item.as_ref() {
+                    DragItem::File(f) => {
+                        *action = Some(TreeAction::MoveFile {
+                            file: f.clone(),
+                            target_dir: sub.path.clone(),
+                        });
+                    }
+                    DragItem::Dir(d) => {
+                        *action = Some(TreeAction::MoveDir {
+                            dir: d.clone(),
+                            target_dir: sub.path.clone(),
+                        });
                     }
                 }
             }
@@ -956,8 +975,9 @@ impl App {
                 label.push_str(&format!("  ({dir})"));
             }
         }
+        let row_h = (self.settings.ui_size() * 1.55).round().max(22.0);
         let resp = ui.add_sized(
-            [ui.available_width(), 22.0],
+            [ui.available_width(), row_h],
             egui::Button::selectable(selected, label)
                 .truncate()
                 .sense(Sense::click_and_drag()),
@@ -1063,17 +1083,18 @@ impl App {
         if changed {
             self.dirty = true;
             self.last_edit = Instant::now();
-            if let Some(q) = &highlight {
-                if self.search_cache_key == *q {
-                    search::update_file_hits(&mut self.search_hits, &name, &self.text, q);
-                }
+            if let Some(q) = &highlight
+                && self.search_cache_key == *q
+            {
+                search::update_file_hits(&mut self.search_hits, &name, &self.text, q);
             }
         }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        type DialogAction = Box<dyn FnOnce(&mut App) -> Result<(), String>>;
         let mut close = false;
-        let mut action: Option<Box<dyn FnOnce(&mut App) -> Result<(), String>>> = None;
+        let mut action: Option<DialogAction> = None;
         let focus = std::mem::take(&mut self.dialog_focus);
         let err_msg = self.dialog_error.clone();
 
@@ -1266,20 +1287,18 @@ impl eframe::App for App {
             && self.open_file.is_some()
             && no_dialog
             && !self.show_settings
+            && let Some(img) = editor::take_pasted_image(&ctx)
+            && let Some(folder) = self.folder.clone()
         {
-            if let Some(img) = editor::take_pasted_image(&ctx) {
-                if let Some(folder) = self.folder.clone() {
-                    match storage::save_pasted_image(&folder, &img) {
-                        Ok(rel) => {
-                            self.editor.insert_image_link(&mut self.text, &rel);
-                            self.dirty = true;
-                            self.last_edit = Instant::now();
-                            self.invalidate_search();
-                            self.status = "Картинка вставлена".into();
-                        }
-                        Err(e) => self.status = format!("Не удалось вставить картинку: {e}"),
-                    }
+            match storage::save_pasted_image(&folder, &img) {
+                Ok(rel) => {
+                    self.editor.insert_image_link(&mut self.text, &rel);
+                    self.dirty = true;
+                    self.last_edit = Instant::now();
+                    self.invalidate_search();
+                    self.status = "Картинка вставлена".into();
                 }
+                Err(e) => self.status = format!("Не удалось вставить картинку: {e}"),
             }
         }
 
@@ -1344,7 +1363,7 @@ impl eframe::App for App {
                         &mut self.view,
                         self.open_file.as_deref(),
                         &pal,
-                        self.settings.show_hints,
+                        &self.settings,
                     );
                     if out.changed {
                         self.save_map();
@@ -1382,16 +1401,13 @@ impl eframe::App for App {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "🖼 Отпусти картинку, чтобы вставить в заметку",
-                egui::FontId::proportional(20.0),
+                self.settings.font_id(self.settings.ui_size() * 1.4),
                 Color32::WHITE,
             );
         }
 
-        let prev_theme = self.settings.theme;
-        if settings::window(&ctx, &mut self.show_settings, &mut self.settings)
-            && self.settings.theme != prev_theme
-        {
-            settings::apply(&ctx, self.settings.theme);
+        if settings::window(&ctx, &mut self.show_settings, &mut self.settings) {
+            settings::apply(&ctx, &self.settings);
         }
 
         self.dialogs(&ctx);
@@ -1418,22 +1434,33 @@ impl eframe::App for App {
 mod tests {
     use super::*;
 
-    /// Проверяем, что все значки есть во встроенных шрифтах.
+    /// Проверяем, что все значки есть во встроенных шрифтах (и в обычном, и в моноширинном).
     #[test]
     fn icons_have_glyphs() {
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |_| {});
-        let font = egui::FontId::proportional(14.0);
-        let mut missing = Vec::new();
-        for s in [
-            "◀", "▶", "📂", "📁", "📝", "🗺", "⚙", "🔄", "➕", "🖼", "🔍", "🗑", "×", "📥",
-            "•", "·", "—", "«", "»", "…",
-        ] {
-            if !ctx.fonts_mut(|f| f.has_glyphs(&font, s)) {
-                missing.push(s);
+        for font in [egui::FontId::proportional(14.0), egui::FontId::monospace(14.0)] {
+            let mut missing = Vec::new();
+            for s in [
+                "◀", "▶", "📂", "📁", "📝", "🗺", "⚙", "🔄", "➕", "🖼", "🔍", "🗑", "×", "📥",
+                "•", "·", "—", "«", "»", "…",
+            ] {
+                if !ctx.fonts_mut(|f| f.has_glyphs(&font, s)) {
+                    missing.push(s);
+                }
             }
+            assert!(missing.is_empty(), "нет глифов ({:?}) для: {missing:?}", font.family);
         }
-        assert!(missing.is_empty(), "нет глифов для: {missing:?}");
+    }
+
+    #[test]
+    fn settings_old_json_compat() {
+        let old = r#"{"theme":"TokyoNight","font_size":18.0,"monospace":true,"show_map_hint":false}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.font_size, 18.0);
+        assert_eq!(s.ui_font_size, 14.0);
+        assert!(s.monospace);
+        assert!(!s.show_hints);
     }
 
     #[test]
@@ -1474,8 +1501,30 @@ mod tests {
         let root = std::path::Path::new("/tmp/notes");
         let p = storage::abs(root, "../../etc/passwd");
         assert!(p.starts_with(root));
+        assert_ne!(p, root);
         let p2 = storage::abs(root, "C:/Windows/win.ini");
         assert!(p2.starts_with(root));
+        assert_ne!(p2, root);
+        #[cfg(not(windows))]
+        {
+            // На Linux имена с двоеточием не должны схлопываться в корень папки
+            let p3 = storage::abs(root, "Notes:old");
+            assert_eq!(p3, root.join("Notes:old"));
+        }
+    }
+
+    #[test]
+    fn same_disk_entry_distinguishes_two_files() {
+        let dir = std::env::temp_dir().join(format!("nm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("one.txt");
+        let b = dir.join("two.txt");
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        assert!(storage::is_same_disk_entry(&a, &a));
+        assert!(!storage::is_same_disk_entry(&a, &b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

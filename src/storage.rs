@@ -59,15 +59,43 @@ pub fn display_name(path: &str) -> &str {
 }
 
 /// Безопасно собирает абсолютный путь внутри `folder` (без выхода через `..` или буквы дисков).
+/// На Linux сохраняет допустимые имена с `:` (например `10:30.txt`).
 pub fn abs(folder: &Path, rel: &str) -> PathBuf {
     let mut p = folder.to_path_buf();
     for part in rel.split(['/', '\\']) {
-        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        let is_drive_prefix = part.len() == 2
+            && part.as_bytes()[1] == b':'
+            && part.as_bytes()[0].is_ascii_alphabetic();
+        if is_drive_prefix || (cfg!(windows) && part.contains(':')) {
             continue;
         }
         p.push(part);
     }
     p
+}
+
+/// Проверяет, указывают ли два пути на один и тот же существующий объект на диске
+/// (нужно для безопасного переименования со сменой регистра: на NTFS вернёт `true`,
+/// а для двух разных файлов `a.txt` и `A.txt` на Linux ext4 — `false`).
+pub fn is_same_disk_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+            return ca == cb;
+        }
+        false
+    }
 }
 
 /// Читает текстовый файл и приводит Windows-переносы `\r\n` к `\n`.
@@ -86,7 +114,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         return std::fs::write(path, data);
     };
     let tmp = dir.join(format!(".notemap-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, data)?;
+    if let Err(e) = std::fs::write(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         std::fs::write(path, data)?;
@@ -96,12 +127,19 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Считает реальное число файлов/папок внутри директории на диске (включая скрытые и не-`.txt`).
 pub fn count_disk_entries(dir: &Path) -> std::io::Result<usize> {
+    count_disk_entries_inner(dir, 0)
+}
+
+fn count_disk_entries_inner(dir: &Path, depth: usize) -> std::io::Result<usize> {
+    if depth > 32 {
+        return Ok(0);
+    }
     let mut total = 0usize;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         total += 1;
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            total += count_disk_entries(&entry.path()).unwrap_or(0);
+            total += count_disk_entries_inner(&entry.path(), depth + 1).unwrap_or(0);
         }
     }
     Ok(total)
@@ -230,14 +268,12 @@ fn free_image_name(folder: &Path, stem: &str, ext: &str) -> String {
 pub fn import_image(folder: &Path, src: &Path) -> Result<String, String> {
     std::fs::create_dir_all(folder.join(IMAGES_DIR)).map_err(|e| e.to_string())?;
     // если картинка уже лежит в .images и имя безопасно для ссылки — просто ссылаемся на неё
-    if let (Ok(a), Ok(b)) = (src.parent().unwrap_or(src).canonicalize(), folder.join(IMAGES_DIR).canonicalize()) {
-        if a == b {
-            if let Some(n) = src.file_name().and_then(|n| n.to_str()) {
-                if !n.contains(')') {
-                    return Ok(format!("{IMAGES_DIR}/{n}"));
-                }
-            }
-        }
+    if let (Ok(a), Ok(b)) = (src.parent().unwrap_or(src).canonicalize(), folder.join(IMAGES_DIR).canonicalize())
+        && a == b
+        && let Some(n) = src.file_name().and_then(|n| n.to_str())
+        && !n.contains(')')
+    {
+        return Ok(format!("{IMAGES_DIR}/{n}"));
     }
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("png").to_lowercase();

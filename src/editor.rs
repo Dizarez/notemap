@@ -396,8 +396,9 @@ pub fn show(
                             img_resp.on_hover_text(format!("{img_rel} (ПКМ — меню, двойной клик — крупно)"))
                         }
                         CachedImage::Error(err) => {
+                            let err_h = (settings.ui_size() * 1.8).round().max(26.0);
                             let r = ui.add_sized(
-                                [max_w, 26.0],
+                                [max_w, err_h],
                                 egui::Button::new(format!("🖼 Не удалось загрузить {img_rel}: {err}"))
                                     .truncate()
                                     .sense(Sense::click()),

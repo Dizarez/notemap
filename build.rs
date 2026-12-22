@@ -21,7 +21,7 @@ fn main() {
             .into_iter()
             .find(|cmd| {
                 Command::new(cmd)
-                    .args(["assets/notemap.rc", "-O", "coff", "-o"])
+                    .args(["-I", "assets", "assets/notemap.rc", "-O", "coff", "-o"])
                     .arg(&obj)
                     .status()
                     .is_ok_and(|s| s.success())

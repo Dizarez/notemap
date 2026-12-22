@@ -5,12 +5,11 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::settings::Palette;
+use crate::settings::{Palette, Settings};
 use crate::storage::display_name;
 
 const NODE_H: f32 = 40.0;
 const NODE_MIN_W: f32 = 120.0;
-const FONT: f32 = 15.0;
 
 /// То, что хранится в map.json.
 #[derive(Default, Serialize, Deserialize)]
@@ -133,24 +132,26 @@ pub fn show(
     view: &mut MapView,
     current: Option<&str>,
     pal: &Palette,
-    show_hint: bool,
+    settings: &Settings,
 ) -> MapOutput {
     let mut out = MapOutput::default();
     let (canvas, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let area = canvas.rect;
     let pointer = ui.input(|i| i.pointer.latest_pos());
+    let base_font = settings.ui_size();
+    let node_h = (base_font * 2.6).max(36.0);
 
     // ---- центрирование на файле ----
-    if let Some(f) = view.focus_on.take() {
-        if let Some(p) = map.nodes.get(&f) {
-            let font0 = FontId::proportional(FONT * view.zoom);
-            let w = painter
-                .layout_no_wrap(display_name(&f).to_string(), font0, Color32::WHITE)
-                .size()
-                .x;
-            let node_w = (w / view.zoom + 28.0).max(NODE_MIN_W);
-            view.pan = -(vec2(p[0] + node_w / 2.0, p[1] + NODE_H / 2.0)) * view.zoom;
-        }
+    if let Some(f) = view.focus_on.take()
+        && let Some(p) = map.nodes.get(&f)
+    {
+        let font0 = settings.font_id(base_font * view.zoom);
+        let w = painter
+            .layout_no_wrap(display_name(&f).to_string(), font0, Color32::WHITE)
+            .size()
+            .x;
+        let node_w = (w / view.zoom + 28.0).max(NODE_MIN_W);
+        view.pan = -(vec2(p[0] + node_w / 2.0, p[1] + node_h / 2.0)) * view.zoom;
     }
 
     // ---- перемещение холста ----
@@ -160,7 +161,7 @@ pub fn show(
 
     let mut zoom = view.zoom;
     let mut origin = area.center() + view.pan;
-    let mut font = FontId::proportional(FONT * zoom);
+    let mut font = settings.font_id(base_font * zoom);
 
     // прямоугольник карточки на экране
     let calc_node_rect = |name: &str, p: [f32; 2], origin: Pos2, zoom: f32, font: &FontId| -> Rect {
@@ -168,7 +169,7 @@ pub fn show(
             .layout_no_wrap(display_name(name).to_string(), font.clone(), Color32::WHITE)
             .size()
             .x;
-        let size = vec2((w + 28.0 * zoom).max(NODE_MIN_W * zoom), NODE_H * zoom);
+        let size = vec2((w + 28.0 * zoom).max(NODE_MIN_W * zoom), node_h * zoom);
         Rect::from_min_size(origin + vec2(p[0], p[1]) * zoom, size)
     };
 
@@ -235,36 +236,36 @@ pub fn show(
         if hresp.drag_started() {
             view.edge_from = Some(name.clone());
         }
-        if hresp.drag_stopped() {
-            if let (Some(from), Some(ptr)) = (view.edge_from.take(), pointer) {
-                // rfind — верхняя видимая карточка при наложении
-                let target = names
-                    .iter()
-                    .rfind(|n| **n != from && calc_node_rect(n, map.nodes[*n], origin, zoom, &font).contains(ptr));
-                if let Some(to) = target {
-                    let edge = (from, to.clone());
-                    if !map.edges.contains(&edge) {
-                        map.edges.push(edge);
-                        out.changed = true;
-                    }
+        if hresp.drag_stopped()
+            && let (Some(from), Some(ptr)) = (view.edge_from.take(), pointer)
+        {
+            // rfind — верхняя видимая карточка при наложении
+            let target = names
+                .iter()
+                .rfind(|n| **n != from && calc_node_rect(n, map.nodes[*n], origin, zoom, &font).contains(ptr));
+            if let Some(to) = target {
+                let edge = (from, to.clone());
+                if !map.edges.contains(&edge) {
+                    map.edges.push(edge);
+                    out.changed = true;
                 }
             }
         }
     }
 
     // ---- масштаб (только когда курсор реально над картой, не над окнами/меню) ----
-    if canvas.hovered() || hovered_node {
-        if let Some(ptr) = pointer {
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let factor = pinch * (scroll * 0.0015).exp();
-            if (factor - 1.0).abs() > 1e-4 {
-                let world = (ptr - origin) / view.zoom;
-                view.zoom = (view.zoom * factor).clamp(0.2, 3.0);
-                view.pan = ptr - area.center() - world * view.zoom;
-                zoom = view.zoom;
-                origin = area.center() + view.pan;
-                font = FontId::proportional(FONT * zoom);
-            }
+    if (canvas.hovered() || hovered_node)
+        && let Some(ptr) = pointer
+    {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = pinch * (scroll * 0.0015).exp();
+        if (factor - 1.0).abs() > 1e-4 {
+            let world = (ptr - origin) / view.zoom;
+            view.zoom = (view.zoom * factor).clamp(0.2, 3.0);
+            view.pan = ptr - area.center() - world * view.zoom;
+            zoom = view.zoom;
+            origin = area.center() + view.pan;
+            font = settings.font_id(base_font * zoom);
         }
     }
 
@@ -290,7 +291,7 @@ pub fn show(
     if canvas.secondary_clicked() {
         if let Some(ptr) = pointer {
             let w = (ptr - origin) / zoom;
-            view.menu_world_pos = [w.x - NODE_MIN_W / 2.0, w.y - NODE_H / 2.0];
+            view.menu_world_pos = [w.x - NODE_MIN_W / 2.0, w.y - node_h / 2.0];
         }
         view.menu_target = match edge_under_pointer {
             Some(i) => MenuTarget::Edge(i),
@@ -336,15 +337,15 @@ pub fn show(
     }
 
     // временная стрелка, пока тянем
-    if let (Some(from), Some(ptr)) = (&view.edge_from, pointer) {
-        if let Some(r) = rects.get(from.as_str()) {
-            let start = pos2(r.right(), r.center().y);
-            draw_arrow(&painter, start, ptr, pal.accent, zoom, pal.glow);
-        }
+    if let (Some(from), Some(ptr)) = (&view.edge_from, pointer)
+        && let Some(r) = rects.get(from.as_str())
+    {
+        let start = pos2(r.right(), r.center().y);
+        draw_arrow(&painter, start, ptr, pal.accent, zoom, pal.glow);
     }
 
     let radius = 6.0 * zoom;
-    let small = FontId::proportional((11.0 * zoom).max(6.0));
+    let small = settings.font_id((base_font * 0.78 * zoom).max(6.0));
     for (name, rect) in &rects {
         let is_current = current == Some(*name);
         let hovered = hovered_card.as_deref() == Some(*name);
@@ -384,12 +385,12 @@ pub fn show(
         painter.circle_filled(hc, 5.0 * zoom.max(0.6), pal.accent);
     }
 
-    if show_hint {
+    if settings.show_hints {
         painter.text(
             area.left_bottom() + vec2(8.0, -6.0),
             Align2::LEFT_BOTTOM,
             "Клик — открыть · тяни карточку — переместить · тяни за точку справа — стрелка · ПКМ — меню (удалить, создать) · колесо — масштаб",
-            FontId::proportional(12.0),
+            settings.font_id((base_font * 0.86).max(10.0)),
             pal.weak,
         );
     }
@@ -399,7 +400,7 @@ pub fn show(
             area.center(),
             Align2::CENTER_CENTER,
             "В папке нет .txt файлов",
-            FontId::proportional(16.0),
+            settings.font_id(base_font * 1.15),
             pal.weak,
         );
     }

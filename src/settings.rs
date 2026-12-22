@@ -51,6 +51,7 @@ impl ThemeKind {
 pub struct Settings {
     pub theme: ThemeKind,
     pub font_size: f32,
+    pub ui_font_size: f32,
     pub monospace: bool,
     #[serde(alias = "show_map_hint")]
     pub show_hints: bool,
@@ -61,6 +62,7 @@ impl Default for Settings {
         Self {
             theme: ThemeKind::Dark,
             font_size: 15.0,
+            ui_font_size: 14.0,
             monospace: false,
             show_hints: true,
         }
@@ -68,13 +70,24 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn editor_font(&self) -> egui::FontId {
-        let size = self.font_size.clamp(10.0, 32.0);
+    pub fn font_family(&self) -> egui::FontFamily {
         if self.monospace {
-            egui::FontId::monospace(size)
+            egui::FontFamily::Monospace
         } else {
-            egui::FontId::proportional(size)
+            egui::FontFamily::Proportional
         }
+    }
+
+    pub fn font_id(&self, size: f32) -> egui::FontId {
+        egui::FontId::new(size, self.font_family())
+    }
+
+    pub fn editor_font(&self) -> egui::FontId {
+        self.font_id(self.font_size.clamp(10.0, 32.0))
+    }
+
+    pub fn ui_size(&self) -> f32 {
+        self.ui_font_size.clamp(11.0, 22.0)
     }
 }
 
@@ -251,9 +264,9 @@ pub fn palette(kind: ThemeKind) -> Palette {
     }
 }
 
-/// Применяет тему ко всему интерфейсу.
-pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
-    let p = palette(kind);
+/// Применяет тему, шрифт и размер шрифта интерфейса ко всему приложению.
+pub fn apply(ctx: &egui::Context, s: &Settings) {
+    let p = palette(s.theme);
     let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.override_text_color = Some(p.text);
     v.weak_text_color = Some(p.weak);
@@ -283,8 +296,28 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
         wv.weak_bg_fill = fill;
         wv.fg_stroke = Stroke::new(1.0, p.text);
     }
+    w.hovered.fg_stroke = Stroke::new(1.5, p.text);
+    w.active.fg_stroke = Stroke::new(2.0, p.accent);
     w.hovered.bg_stroke = Stroke::new(1.0, p.accent.gamma_multiply(0.7));
     w.active.bg_stroke = Stroke::new(1.0, p.accent);
+
+    let fam = s.font_family();
+    let base = s.ui_size();
+    ctx.all_styles_mut(|style| {
+        use egui::{FontId, TextStyle};
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new((base * 0.78).round().max(9.0), fam.clone()),
+        );
+        style.text_styles.insert(TextStyle::Body, FontId::new(base, fam.clone()));
+        style.text_styles.insert(TextStyle::Button, FontId::new(base, fam.clone()));
+        style.text_styles.insert(TextStyle::Monospace, FontId::new(base, egui::FontFamily::Monospace));
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new((base * 1.35).round(), fam.clone()),
+        );
+        style.spacing.interact_size.y = (base * 1.35).round().max(18.0);
+    });
 
     ctx.set_theme(if p.dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.set_visuals_of(if p.dark { egui::Theme::Dark } else { egui::Theme::Light }, v);
@@ -292,12 +325,30 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
 
 /// Окно настроек. Возвращает true, если что-то поменялось.
 pub fn window(ctx: &egui::Context, open: &mut bool, s: &mut Settings) -> bool {
+    if !*open {
+        return false;
+    }
     let mut changed = false;
+    let mut close_clicked = false;
     egui::Window::new("⚙ Настройки")
-        .open(open)
+        .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .show(ctx, |ui| {
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.strong(egui::RichText::new("⚙ Настройки").size((s.ui_size() * 1.15).round()));
+                },
+                |ui| {
+                    if ui.small_button("×").on_hover_text("Закрыть").clicked() {
+                        close_clicked = true;
+                    }
+                },
+            );
+            ui.separator();
+            ui.add_space(2.0);
+
             egui::Grid::new("settings_grid")
                 .num_columns(2)
                 .spacing([16.0, 10.0])
@@ -312,15 +363,19 @@ pub fn window(ctx: &egui::Context, open: &mut bool, s: &mut Settings) -> bool {
                         });
                     ui.end_row();
 
-                    ui.label("Размер шрифта");
+                    ui.label("Шрифт");
+                    ui.horizontal(|ui| {
+                        changed |= ui.radio_value(&mut s.monospace, false, "Обычный").changed();
+                        changed |= ui.radio_value(&mut s.monospace, true, "Моноширинный").changed();
+                    });
+                    ui.end_row();
+
+                    ui.label("Размер текста");
                     changed |= ui.add(egui::Slider::new(&mut s.font_size, 10.0..=32.0).step_by(1.0)).changed();
                     ui.end_row();
 
-                    ui.label("Шрифт редактора");
-                    ui.horizontal(|ui| {
-                        changed |= ui.radio_value(&mut s.monospace, true, "Моноширинный").changed();
-                        changed |= ui.radio_value(&mut s.monospace, false, "Обычный").changed();
-                    });
+                    ui.label("Размер интерфейса");
+                    changed |= ui.add(egui::Slider::new(&mut s.ui_font_size, 11.0..=22.0).step_by(1.0)).changed();
                     ui.end_row();
 
                     ui.label("Подсказки");
@@ -333,5 +388,8 @@ pub fn window(ctx: &egui::Context, open: &mut bool, s: &mut Settings) -> bool {
                 changed = true;
             }
         });
+    if close_clicked {
+        *open = false;
+    }
     changed
 }
