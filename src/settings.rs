@@ -1,5 +1,6 @@
 //! Настройки приложения и цветовые темы.
 
+use crate::i18n::Lang;
 use eframe::egui;
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
@@ -31,17 +32,22 @@ impl ThemeKind {
         ThemeKind::TokyoNightDay,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemeKind::Dark => "Тёмная",
-            ThemeKind::Light => "Светлая",
-            ThemeKind::Neon => "Неон",
-            ThemeKind::Midnight => "Полночь",
-            ThemeKind::WarmDark => "Тёплая тёмная",
-            ThemeKind::TokyoNight => "Tokyo Night",
-            ThemeKind::TokyoNightStorm => "Tokyo Night Storm",
-            ThemeKind::TokyoNightMoon => "Tokyo Night Moon",
-            ThemeKind::TokyoNightDay => "Tokyo Night Day",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (ThemeKind::Dark, Lang::Ru) => "Тёмная",
+            (ThemeKind::Dark, Lang::En) => "Dark",
+            (ThemeKind::Light, Lang::Ru) => "Светлая",
+            (ThemeKind::Light, Lang::En) => "Light",
+            (ThemeKind::Neon, Lang::Ru) => "Неон",
+            (ThemeKind::Neon, Lang::En) => "Neon",
+            (ThemeKind::Midnight, Lang::Ru) => "Полночь",
+            (ThemeKind::Midnight, Lang::En) => "Midnight",
+            (ThemeKind::WarmDark, Lang::Ru) => "Тёплая тёмная",
+            (ThemeKind::WarmDark, Lang::En) => "Warm Dark",
+            (ThemeKind::TokyoNight, _) => "Tokyo Night",
+            (ThemeKind::TokyoNightStorm, _) => "Tokyo Night Storm",
+            (ThemeKind::TokyoNightMoon, _) => "Tokyo Night Moon",
+            (ThemeKind::TokyoNightDay, _) => "Tokyo Night Day",
         }
     }
 }
@@ -49,6 +55,7 @@ impl ThemeKind {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub lang: Lang,
     pub theme: ThemeKind,
     pub font_size: f32,
     pub ui_font_size: f32,
@@ -60,6 +67,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            lang: Lang::default(),
             theme: ThemeKind::Dark,
             font_size: 15.0,
             ui_font_size: 14.0,
@@ -330,18 +338,20 @@ pub fn window(ctx: &egui::Context, open: &mut bool, s: &mut Settings) -> bool {
     }
     let mut changed = false;
     let mut close_clicked = false;
-    egui::Window::new("⚙ Настройки")
+    egui::Window::new("settings_window")
+        .id(egui::Id::unique("settings_window"))
         .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .show(ctx, |ui| {
+            let t = s.lang.tr();
             egui::Sides::new().show(
                 ui,
                 |ui| {
-                    ui.strong(egui::RichText::new("⚙ Настройки").size((s.ui_size() * 1.15).round()));
+                    ui.strong(egui::RichText::new(t.settings_title).size((s.ui_size() * 1.15).round()));
                 },
                 |ui| {
-                    if ui.small_button("×").on_hover_text("Закрыть").clicked() {
+                    if ui.small_button("×").on_hover_text(t.settings_close_tip).clicked() {
                         close_clicked = true;
                     }
                 },
@@ -353,38 +363,55 @@ pub fn window(ctx: &egui::Context, open: &mut bool, s: &mut Settings) -> bool {
                 .num_columns(2)
                 .spacing([16.0, 10.0])
                 .show(ui, |ui| {
-                    ui.label("Тема");
-                    egui::ComboBox::from_id_salt("theme")
-                        .selected_text(s.theme.label())
+                    ui.label(t.settings_lang);
+                    egui::ComboBox::from_id_salt("lang")
+                        .selected_text(s.lang.native_name())
                         .show_ui(ui, |ui| {
-                            for t in ThemeKind::ALL {
-                                changed |= ui.selectable_value(&mut s.theme, t, t.label()).changed();
+                            for l in Lang::ALL {
+                                changed |= ui.selectable_value(&mut s.lang, l, l.native_name()).changed();
                             }
                         });
                     ui.end_row();
 
-                    ui.label("Шрифт");
+                    let lang = s.lang;
+                    let t = lang.tr();
+
+                    ui.label(t.settings_theme);
+                    egui::ComboBox::from_id_salt("theme")
+                        .selected_text(s.theme.label(lang))
+                        .show_ui(ui, |ui| {
+                            for th in ThemeKind::ALL {
+                                changed |= ui.selectable_value(&mut s.theme, th, th.label(lang)).changed();
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(t.settings_font);
                     ui.horizontal(|ui| {
-                        changed |= ui.radio_value(&mut s.monospace, false, "Обычный").changed();
-                        changed |= ui.radio_value(&mut s.monospace, true, "Моноширинный").changed();
+                        changed |= ui.radio_value(&mut s.monospace, false, t.settings_font_regular).changed();
+                        changed |= ui.radio_value(&mut s.monospace, true, t.settings_font_mono).changed();
                     });
                     ui.end_row();
 
-                    ui.label("Размер текста");
+                    ui.label(t.settings_text_size);
                     changed |= ui.add(egui::Slider::new(&mut s.font_size, 10.0..=32.0).step_by(1.0)).changed();
                     ui.end_row();
 
-                    ui.label("Размер интерфейса");
+                    ui.label(t.settings_ui_size);
                     changed |= ui.add(egui::Slider::new(&mut s.ui_font_size, 11.0..=22.0).step_by(1.0)).changed();
                     ui.end_row();
 
-                    ui.label("Подсказки");
-                    changed |= ui.checkbox(&mut s.show_hints, "Показывать подсказки").changed();
+                    ui.label(t.settings_hints);
+                    changed |= ui.checkbox(&mut s.show_hints, t.settings_show_hints).changed();
                     ui.end_row();
                 });
             ui.add_space(6.0);
-            if ui.button("Сбросить всё").clicked() {
-                *s = Settings::default();
+            if ui.button(s.lang.tr().settings_reset).clicked() {
+                let keep_lang = s.lang;
+                *s = Settings {
+                    lang: keep_lang,
+                    ..Settings::default()
+                };
                 changed = true;
             }
         });

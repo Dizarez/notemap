@@ -262,6 +262,8 @@ pub fn show(
     highlight: Option<&str>,
 ) -> bool {
     let font = settings.editor_font();
+    let lang = settings.lang;
+    let t = lang.tr();
     let text_color = pal.text;
     let hl_bg = pal.highlight;
     let mut changed = false;
@@ -295,7 +297,7 @@ pub fn show(
                     .min_size(avail)
                     .frame(egui::Frame::NONE)
                     .lock_focus(true)
-                    .hint_text("Начни писать…")
+                    .hint_text(t.editor_placeholder)
                     .layouter(&mut layouter)
                     .show(ui);
 
@@ -393,35 +395,35 @@ pub fn show(
                             if img_resp.double_clicked() {
                                 state.lightbox = Some(full.clone());
                             }
-                            img_resp.on_hover_text(format!("{img_rel} (ПКМ — меню, двойной клик — крупно)"))
+                            img_resp.on_hover_text(lang.image_hover(img_rel))
                         }
                         CachedImage::Error(err) => {
                             let err_h = (settings.ui_size() * 1.8).round().max(26.0);
                             let r = ui.add_sized(
                                 [max_w, err_h],
-                                egui::Button::new(format!("🖼 Не удалось загрузить {img_rel}: {err}"))
+                                egui::Button::new(lang.err_load_image(img_rel, err))
                                     .truncate()
                                     .sense(Sense::click()),
                             );
                             if r.clicked() {
                                 retry_img = Some(full.clone());
                             }
-                            r.on_hover_text("Нажми, чтобы попробовать загрузить снова")
+                            r.on_hover_text(t.image_retry_tip)
                         }
                     };
                     if scroll_target == Some(*img_line) {
                         ui.scroll_to_rect(resp.rect.expand(24.0), Some(egui::Align::Center));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("🔍 Показать крупно").clicked() {
+                        if ui.button(t.menu_zoom_image).clicked() {
                             state.lightbox = Some(full.clone());
                             ui.close();
                         }
-                        if ui.button("🔄 Перезагрузить").clicked() {
+                        if ui.button(t.menu_reload_image).clicked() {
                             retry_img = Some(full.clone());
                             ui.close();
                         }
-                        if ui.button("🗑 Удалить из текста").clicked() {
+                        if ui.button(t.menu_remove_from_text).clicked() {
                             delete_img = Some(i);
                             ui.close();
                         }
@@ -454,7 +456,7 @@ pub fn show(
             ui.horizontal(|ui| {
                 ui.weak(path.file_name().and_then(|s| s.to_str()).unwrap_or(""));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Закрыть").clicked() {
+                    if ui.button(t.close_btn).clicked() {
                         keep_open = false;
                     }
                 });

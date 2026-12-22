@@ -138,6 +138,7 @@ pub fn show(
     let (canvas, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let area = canvas.rect;
     let pointer = ui.input(|i| i.pointer.latest_pos());
+    let t = settings.lang.tr();
     let base_font = settings.ui_size();
     let node_h = (base_font * 2.6).max(36.0);
 
@@ -208,21 +209,21 @@ pub fn show(
             out.delete = Some(name.clone());
         }
         resp.context_menu(|ui| {
-            if ui.button("Открыть").clicked() {
+            if ui.button(t.menu_open).clicked() {
                 out.open = Some(name.clone());
                 ui.close();
             }
-            if ui.button("Переименовать").clicked() {
+            if ui.button(t.menu_rename).clicked() {
                 out.rename = Some(name.clone());
                 ui.close();
             }
-            if ui.button("Удалить все стрелки этого файла").clicked() {
+            if ui.button(t.menu_delete_all_arrows).clicked() {
                 map.edges.retain(|(a, b)| a != name && b != name);
                 out.changed = true;
                 ui.close();
             }
             ui.separator();
-            if ui.button("🗑 Удалить файл").clicked() {
+            if ui.button(t.menu_delete_file).clicked() {
                 out.delete = Some(name.clone());
                 ui.close();
             }
@@ -300,7 +301,7 @@ pub fn show(
     }
     canvas.context_menu(|ui| match view.menu_target.clone() {
         MenuTarget::Edge(i) => {
-            if ui.button("Удалить стрелку").clicked() {
+            if ui.button(t.menu_delete_arrow).clicked() {
                 if i < map.edges.len() {
                     map.edges.remove(i);
                     out.changed = true;
@@ -309,11 +310,11 @@ pub fn show(
             }
         }
         MenuTarget::Empty => {
-            if ui.button("➕ Новый файл здесь").clicked() {
+            if ui.button(t.menu_new_file_here).clicked() {
                 out.new_file_at = Some(view.menu_world_pos);
                 ui.close();
             }
-            if ui.button("Сбросить вид").clicked() {
+            if ui.button(t.menu_reset_view).clicked() {
                 view.pan = Vec2::ZERO;
                 view.zoom = 1.0;
                 ui.close();
@@ -389,7 +390,7 @@ pub fn show(
         painter.text(
             area.left_bottom() + vec2(8.0, -6.0),
             Align2::LEFT_BOTTOM,
-            "Клик — открыть · тяни карточку — переместить · тяни за точку справа — стрелка · ПКМ — меню (удалить, создать) · колесо — масштаб",
+            t.map_hint,
             settings.font_id((base_font * 0.86).max(10.0)),
             pal.weak,
         );
@@ -399,7 +400,7 @@ pub fn show(
         painter.text(
             area.center(),
             Align2::CENTER_CENTER,
-            "В папке нет .txt файлов",
+            t.map_no_txt_files,
             settings.font_id(base_font * 1.15),
             pal.weak,
         );

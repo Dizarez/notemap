@@ -3,6 +3,7 @@
 //! Все пути внутри приложения — относительные, от корня открытой папки,
 //! с разделителем `/` (например `Работа/Планы.txt`). Пустая строка — корень.
 
+use crate::i18n::Lang;
 use crate::map::MapData;
 use std::path::{Path, PathBuf};
 
@@ -192,38 +193,39 @@ fn is_windows_reserved(name: &str) -> bool {
     )
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+fn check_name(name: &str, lang: Lang) -> Result<(), String> {
+    let t = lang.tr();
     if name.is_empty() {
-        return Err("Имя не может быть пустым".into());
+        return Err(t.err_empty_name.into());
     }
     if name.chars().any(|c| c.is_control())
         || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         || name.starts_with('.')
         || name.ends_with('.')
     {
-        return Err("Недопустимые символы в имени".into());
+        return Err(t.err_invalid_chars.into());
     }
     if is_windows_reserved(name) {
-        return Err("Это системное имя зарезервировано в Windows".into());
+        return Err(t.err_windows_reserved.into());
     }
     Ok(())
 }
 
 /// Превращает введённое пользователем имя в имя файла с .txt.
-pub fn file_name_from_input(input: &str) -> Result<String, String> {
+pub fn file_name_from_input(input: &str, lang: Lang) -> Result<String, String> {
     let name = input.trim();
     let name = name
         .strip_suffix(".txt")
         .or_else(|| name.strip_suffix(".TXT"))
         .unwrap_or(name)
         .trim();
-    check_name(name)?;
+    check_name(name, lang)?;
     Ok(format!("{name}.{EXT}"))
 }
 
-pub fn dir_name_from_input(input: &str) -> Result<String, String> {
+pub fn dir_name_from_input(input: &str, lang: Lang) -> Result<String, String> {
     let name = input.trim();
-    check_name(name)?;
+    check_name(name, lang)?;
     Ok(name.to_string())
 }
 
@@ -283,7 +285,11 @@ pub fn import_image(folder: &Path, src: &Path) -> Result<String, String> {
 }
 
 /// Сохраняет картинку из буфера обмена как PNG.
-pub fn save_pasted_image(folder: &Path, img: &eframe::egui::ColorImage) -> Result<String, String> {
+pub fn save_pasted_image(
+    folder: &Path,
+    img: &eframe::egui::ColorImage,
+    lang: Lang,
+) -> Result<String, String> {
     std::fs::create_dir_all(folder.join(IMAGES_DIR)).map_err(|e| e.to_string())?;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -292,7 +298,8 @@ pub fn save_pasted_image(folder: &Path, img: &eframe::egui::ColorImage) -> Resul
     let name = free_image_name(folder, &format!("paste-{secs}"), "png");
     let [w, h] = img.resolution();
     let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-    let buf = image::RgbaImage::from_raw(w as u32, h as u32, bytes).ok_or("Повреждённая картинка")?;
+    let buf = image::RgbaImage::from_raw(w as u32, h as u32, bytes)
+        .ok_or(lang.tr().err_corrupted_image)?;
     buf.save(folder.join(IMAGES_DIR).join(&name)).map_err(|e| e.to_string())?;
     Ok(format!("{IMAGES_DIR}/{name}"))
 }
